@@ -347,5 +347,7 @@
   .op-print-page {
     break-after: avoid;
     page-break-after: avoid;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
   }
 }

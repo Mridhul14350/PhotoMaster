@@ -361,7 +361,23 @@ test('a finished download is confirmed, with no tip ask', async ({ page }) => {
   await expect(page.getByText(/donat/i)).toHaveCount(0);
 });
 
-test('Print uses a site-owned HTML layout for the selected sheet and single photo', async ({ page }) => {
+test('print sheet can be downloaded as a PNG', async ({ page }) => {
+  await openStudio(page);
+  await upload(page, await geometryImage());
+  const fileType = page.getByRole('group', { name: 'File type' });
+  await expect(fileType.getByRole('button', { name: 'PNG', exact: true })).toBeVisible();
+  await fileType.getByRole('button', { name: 'PNG', exact: true }).click();
+
+  const pending = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Download print sheet', exact: true }).click();
+  const download = await pending;
+  expect(download.suggestedFilename()).toMatch(/\.png$/);
+  expect((await downloadBytes(download)).subarray(0, 8)).toEqual(
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+  );
+});
+
+test('Direct print preserves image quality and selected physical dimensions', async ({ page }) => {
   await openStudio(page, '2x2');
   await upload(page, await geometryImage());
 
@@ -380,6 +396,13 @@ test('Print uses a site-owned HTML layout for the selected sheet and single phot
     await expect(page.locator('.op-print-page')).toBeVisible();
     await expect(page.locator('.op-print-page')).toHaveAttribute('style', `width: ${widthMm}mm; height: ${heightMm}mm;`);
     expect(await page.locator('.op-print-document style').evaluate(style => style.textContent)).toBe(`@page { size: ${widthMm}mm ${heightMm}mm; margin: 0; }`);
+    const printImageType = await page.locator('.op-print-photo').first().evaluate(async (image: HTMLImageElement) => (await (await fetch(image.src)).blob()).type);
+    expect(printImageType).toBe('image/png');
+    const colorAdjustment = await page.locator('.op-print-page').evaluate(element => {
+      const style = getComputedStyle(element);
+      return [style.getPropertyValue('print-color-adjust'), style.getPropertyValue('-webkit-print-color-adjust')];
+    });
+    expect(colorAdjustment).toEqual(['exact', 'exact']);
     await expect(page.locator('.op-print-photo')).toHaveCount(count);
     await expect(page.locator('.op-print-photo').first()).toHaveAttribute('style', /width: 50\.8mm; height: 50\.8mm;/);
     await expect(page.locator('.studio-page')).toBeHidden();

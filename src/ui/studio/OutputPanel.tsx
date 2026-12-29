@@ -52,7 +52,7 @@ export interface OutputPanelProps {
   headingLevel?: 2 | 3;
 }
 
-export type SheetFormat = "jpeg" | "pdf";
+export type SheetFormat = "jpeg" | "png" | "pdf";
 export type SingleFormat = "jpeg" | "png" | "pdf";
 
 /** Everything the person chose in the download panel. Lives in the studio, not in the panel. */
@@ -305,7 +305,7 @@ export function OutputPanel({
     try {
       const isSheet = kind === "sheet";
       const format =
-        action === "print" ? "jpeg" : isOriginal ? "jpeg" : isSheet ? sheetFormat : singleFormat;
+        action === "print" ? "png" : isOriginal ? "jpeg" : isSheet ? sheetFormat : singleFormat;
       const out = await exportPhoto(photo, preset, crop, {
         format,
         dpi: isSheet ? sheetDpi : singleDpi,
@@ -539,7 +539,7 @@ export function OutputPanel({
               <Segmented<SheetFormat>
                 label="File type"
                 value={sheetFormat}
-                options={["jpeg", "pdf"] as const}
+                options={["jpeg", "png", "pdf"] as const}
                 render={(v) => FORMAT_LABEL[v]}
                 disabled={busy}
                 onChange={setSheetFormat}
@@ -639,7 +639,7 @@ export function OutputPanel({
             {sheetTooLarge && (
               <p className="op-alert" role="alert">
                 <strong>Sheet too large for one image.</strong> At {sheetDpi} DPI
-                this sheet is more than phones and tablets can render as a JPG.
+                this sheet is more than phones and tablets can render as a single raster image.
                 Choose PDF, or use 300 DPI.
               </p>
             )}
