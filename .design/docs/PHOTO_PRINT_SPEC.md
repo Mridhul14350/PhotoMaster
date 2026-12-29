@@ -171,12 +171,15 @@ The app uses a **hybrid printing approach**:
 
 ### 7.3 API Endpoints (v1)
 
-All endpoints require the header `X-Session-Token`.
+All endpoints below require the header `X-Session-Token`, except the one-time
+`POST /api/session/exchange` bootstrap endpoint. The Local API listens only on
+`127.0.0.1` at its randomly selected session port.
 
 | Method | Path | Purpose |
 |--------|------|---------|
+| POST | `/api/session/exchange` | Exchange a single-use launch handoff for a session token; the only unauthenticated API endpoint |
 | GET | `/api/health` | Backend status check |
-| POST | `/api/dialogs/open-image` | Open native file dialog; returns image ID and path |
+| POST | `/api/dialogs/open-image` | Open native file dialog; returns image ID (metadata is read from `/api/images/{id}`) |
 | GET | `/api/images/{id}` | Image metadata |
 | POST | `/api/images/{id}/preview` | Render soft-proof preview (returns sRGB image) |
 | GET | `/api/printers` | List installed printers |
@@ -194,6 +197,224 @@ All endpoints require the header `X-Session-Token`.
 | GET | `/api/settings` | App settings |
 | PUT | `/api/settings` | Update app settings |
 | GET | `/api/logs/prints` | Print log entries |
+
+### 7.4 Public-page launch and session exchange
+
+The public Print Studio connection is initiated only by the user's `Open Print
+Agent` action. The page must not launch the protocol automatically, scan ports,
+or make Local API requests before that action.
+
+1. The page opens the registered Windows protocol URL
+   `photomaster-print://connect?return=<encoded-public-print-studio-url>`.
+   The `return` value is the canonical
+   `https://photomaster.example/print-studio/` URL, derived from the website's
+   configured/canonical origin (`SITE_URL`), without a fragment.
+2. The agent starts or resumes its Local API on `127.0.0.1:<port>` and opens the
+   return URL with the fragment
+   `#port=<decimal-port>&handoff=<opaque-ticket>`. The port is a decimal TCP
+   port in the range 1–65535. The fragment is not sent with the page request.
+3. Before any exchange request, the page reads the fragment values into
+   transient memory and immediately removes the fragment from the address bar
+   and browser history with a history replacement. It accepts exactly one
+   decimal `port` and one non-empty `handoff`; malformed or duplicate values
+   are rejected without a Local API request.
+4. The page sends exactly one exchange request to
+   `http://127.0.0.1:<port>/api/session/exchange`. It does not derive a host
+   from the fragment or probe any other port or address.
+5. On success, the page holds the returned session token in memory only and
+   sends it in `X-Session-Token` on every protected Local API request. It never
+   places the handoff or session token in another URL, browser history,
+   persistent browser storage, cookies, analytics, or console output.
+
+The handoff ticket is opaque, expires 60 seconds after creation, is single-use,
+and is not the API session token. The exchange request is:
+
+```http
+POST /api/session/exchange HTTP/1.1
+Origin: https://photomaster.example
+Content-Type: application/json
+
+{"handoff":"<single-use-ticket>"}
+```
+
+The agent must accept only the exact allowed public origin
+`https://photomaster.example`; wildcard origins, subdomains, and other schemes
+are not allowed. The browser supplies the `Origin` header. The agent rejects a
+missing or non-matching origin and must not issue a session token for it.
+Successful exchange returns HTTP 200 and exactly:
+
+```json
+{"sessionToken":"<token>","expiresAt":"<ISO-8601 timestamp>"}
+```
+
+`expiresAt` is the session token's expiration time, not the handoff ticket's
+expiration. A token must not be returned in a redirect or URL. Exchange
+failures use a non-2xx response with this JSON shape:
+
+```json
+{"error":{"code":"HANDOFF_EXPIRED","message":"The handoff ticket has expired."}}
+```
+
+The `code` is exactly one of `HANDOFF_EXPIRED`, `HANDOFF_REUSED`, or
+`HANDOFF_INVALID`, for an expired, already-used, or invalid ticket,
+respectively. These errors do not include a session token. A rejected origin
+returns HTTP 403 with code `ORIGIN_NOT_ALLOWED`; an invalid, expired, or reused
+ticket returns HTTP 401. Ticket validation and consumption must be atomic so
+concurrent or repeated exchanges cannot succeed more than once.
+
+For browser CORS, the agent returns `Access-Control-Allow-Origin:
+https://photomaster.example` (never `*`) and `Vary: Origin` only for that exact
+origin. It allows the required `OPTIONS` preflight and the API methods in
+Section 7.3 (`GET`, `POST`, and `PUT`), and the request headers `Content-Type`
+and `X-Session-Token`. It does not allow credentials, cookies, or any other
+origin. The exchange request itself uses the handoff in its JSON body and does
+not send `X-Session-Token`; all other API requests require that header. An
+`OPTIONS` preflight is CORS metadata handling only, not an API operation: it
+cannot return resource data or cause state changes and is answered only for the
+exact allowed origin and requested method/headers.
+
+The page exchanges the handoff only with this loopback agent. It sends neither
+the handoff nor the resulting session token to the hosted PhotoMaster site or
+any third party. Photos, profiles, and print logs are likewise kept on the
+user's computer and are not uploaded to hosted services.
+
+### 7.5 Public-page Local API payloads
+
+These are the page-facing JSON contracts. Object keys and enum values shown
+below are exact; nullable and optional fields are called out explicitly.
+Unless a route says otherwise, requests and responses use JSON. All requests
+target the established `http://127.0.0.1:<port>` base URL and carry
+`X-Session-Token`.
+
+The page's shared option and print-settings shapes are:
+
+```ts
+type PrintOption = { id: string; label: string };
+
+type PrintSettings = {
+  printerName: string;
+  paperSizeId: string;
+  widthMm: number;
+  heightMm: number;
+  fitMode: "fit" | "fill" | "stretch";
+  mediaTypeId: string;
+  qualityId: string;
+  borderless: boolean;
+  profileId: string | null;
+  renderingIntent:
+    | "perceptual"
+    | "relative_colorimetric"
+    | "saturation"
+    | "absolute_colorimetric";
+  colorOwner: "app" | "driver";
+};
+```
+
+The image-selection request has no JSON body. On cancellation,
+`POST /api/dialogs/open-image` returns HTTP 204 and no body. On selection it
+returns `{"id":"<image-id>"}`; the page then calls
+`GET /api/images/{id}` for the metadata:
+
+```ts
+type ImageMetadata = {
+  id: string;
+  fileName: string;
+  widthPx: number;
+  heightPx: number;
+  colorMode: string;
+  bitDepth: number;
+  embeddedProfileName: string | null;
+};
+```
+
+No local filesystem path or image bytes are returned to the browser. The
+preview request to `POST /api/images/{id}/preview` has a `PrintSettings` JSON
+body and returns:
+
+```ts
+type PreviewResult = {
+  previewDataUrl: string;
+  ppi: number;
+  gamutWarnings: string[];
+  warnings: string[];
+  settingsRevision: string;
+};
+```
+
+`previewDataUrl` contains a downsampled sRGB preview as a data URL. `ppi` is
+the calculated pixels-per-inch value. `gamutWarnings` contains gamut-specific
+warnings, and `warnings` contains other preview/settings warnings. The opaque
+`settingsRevision` identifies the settings used for this preview; clients
+compare it with the current revision and must not treat a stale preview as
+current.
+
+`GET /api/printers` returns `PrinterSummary[]`;
+`GET /api/printers/{name}/capabilities` returns `PrinterCapabilities`;
+`GET /api/printers/{name}/settings` returns `PrintSettings`; and
+`PUT /api/printers/{name}/settings` accepts a `PrintSettings` JSON body and
+returns HTTP 204 with no body. Printer names in path segments are URL-encoded.
+
+```ts
+type PrinterSummary = { name: string; isDefault: boolean };
+type PrinterCapabilities = {
+  paperSizes: PrintOption[];
+  mediaTypes: PrintOption[];
+  qualityLevels: PrintOption[];
+  supportsBorderless: boolean;
+  colorOwners: ("app" | "driver")[];
+};
+```
+
+`GET /api/profiles` returns `Profile[]`. `POST /api/profiles` accepts
+`multipart/form-data` with the uploaded local profile in the `file` field and
+returns the created `Profile`. This import is sent only to the loopback agent.
+`GET /api/presets` returns `PrintPreset[]`; `POST /api/presets` accepts
+`{"name":"<preset-name>","settings":<PrintSettings>}` and returns the saved
+`PrintPreset`.
+
+```ts
+type Profile = {
+  id: string;
+  name: string;
+  printerName: string | null;
+  paperName: string | null;
+};
+type PrintPreset = { id: string; name: string; settings: PrintSettings };
+```
+
+`POST /api/print/jobs` accepts
+`{"imageId":"<image-id>","settings":<PrintSettings>}` and returns a
+`PrintJob`. `GET /api/print/jobs/{id}` and
+`POST /api/print/jobs/{id}/cancel` return the updated `PrintJob`; the cancel
+request has no JSON body. Job IDs and printer names in path segments are
+URL-encoded.
+
+```ts
+type PrintJob = {
+  id: string;
+  status: "queued" | "printing" | "completed" | "failed" | "cancelled";
+  progressPercent: number;
+  canCancel: boolean;
+  errorMessage?: string;
+};
+```
+
+`GET /api/logs/prints` returns `PrintLogEntry[]`:
+
+```ts
+type PrintLogEntry = {
+  timestamp: string;
+  imageFileName: string;
+  printerName: string;
+  paperName: string;
+  profileName: string | null;
+  jobStatus: PrintJob["status"];
+};
+```
+
+The page reads image metadata, previews, printer and profile data, presets, job
+state, and print logs only from the Local API. It does not upload photos or
+print logs to PhotoMaster's hosted site or any third party.
 
 ---
 
