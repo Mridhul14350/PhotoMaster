@@ -1,6 +1,6 @@
 # PhotoMaster agent instructions
 
-Use the shared deterministic library in `src/core/index.ts`; browser Canvas and Node Sharp are rendering adapters. Read [docs/agent-guide.md](docs/agent-guide.md) for CLI, MCP, project schema, size presets, original-photo policy and worked examples.
+The website and its photo logic live under `apps/web/`. Node CLI/MCP adapters live under `tools/node-tools/` and currently import the deterministic photo core from `apps/web/src/core/`; browser Canvas and Node Sharp are rendering adapters. Read [docs/agent-guide.md](docs/agent-guide.md) for CLI, MCP, project schema, size presets, original-photo policy and worked examples.
 
 The website is the product. The CLI and MCP server are thin extras for AI assistants. There is no npm package.
 
@@ -15,13 +15,13 @@ The website is the product. The CLI and MCP server are thin extras for AI assist
 
 ## Presets
 
-- `PRESETS` and `PAPERS` in `src/core/presets.ts` are the open size data: five print presets (`35x45`, `50x70`, `33x48`, `51x51`, `2x2`), one standard head rule each (the 2 × 2 in preset also has an eye-line rule), and four papers. `getPreset(id)` returns a copy and throws `INVALID_PRESET` for any other id. Do not add country-specific rules or claim any authority accepts a size; every range is the common published standard for that size.
-- Shared strings live in `src/core/text.ts` (`INDEPENDENCE_NOTE`, `BACKGROUND_NOTE`) and `src/config.ts` (`DISCLAIMER`, `DOWNLOAD_NOTE`, `FACE_NOTICE`); import them, do not retype them.
+- `PRESETS` and `PAPERS` in `apps/web/src/core/presets.ts` are the open size data: five print presets (`35x45`, `50x70`, `33x48`, `51x51`, `2x2`), one standard head rule each (the 2 × 2 in preset also has an eye-line rule), and four papers. `getPreset(id)` returns a copy and throws `INVALID_PRESET` for any other id. Do not add country-specific rules or claim any authority accepts a size; every range is the common published standard for that size.
+- Shared strings live in `apps/web/src/core/text.ts` (`INDEPENDENCE_NOTE`, `BACKGROUND_NOTE`) and `apps/web/src/config.ts` (`DISCLAIMER`, `DOWNLOAD_NOTE`, `FACE_NOTICE`); import them, do not retype them.
 
 ## Checks and analysis
 
-- `measurementChecks` (core, `src/core/geometry.ts`) gives head, eyes, centre and resolution as `pass`, `fail` or `unknown`. `render`, `sheet` and `digital` return them in `checks`, with `warnings`.
-- `analyzePhoto` (`src/core/analysis.ts`; `analyzeFile` in `src/node/analysis.ts`) is measure-only: background evenness, shadow and colour, face lighting, exposure and sharpness, each `pass`, `warn` or `unknown` with a value and a tip. It never edits a photo, and it is not exposed by the CLI or MCP tools yet.
+- `measurementChecks` (core, `apps/web/src/core/geometry.ts`) gives head, eyes, centre and resolution as `pass`, `fail` or `unknown`. `render`, `sheet` and `digital` return them in `checks`, with `warnings`.
+- `analyzePhoto` (`apps/web/src/core/analysis.ts`; `analyzeFile` in `tools/node-tools/src/analysis.ts`) is measure-only: background evenness, shadow and colour, face lighting, exposure and sharpness, each `pass`, `warn` or `unknown` with a value and a tip. It never edits a photo, and it is not exposed by the CLI or MCP tools yet.
 - Never turn a check into an approval. "Measurements fit" is the strongest wording.
 
 ## Interfaces
@@ -33,9 +33,9 @@ The website is the product. The CLI and MCP server are thin extras for AI assist
 
 ## Site and offline
 
-- Live at https://photomaster.example (GitHub: Mridhul14350/PhotoMaster). Site pages: `/`, `/studio/`, one page per size (`/35x45-photo/`, `/50x70-photo/`, `/33x48-photo/`, `/51x51-photo/`, `/2x2-photo/`), `/about/`, `/privacy/`, `/terms/`, `/accessibility/`. All of them are in English only. `scripts/prerender.ts` prerenders all generated pages, plus the sitemap, `robots.txt`, social cards in `dist/og/` and the presets at `dist/data/presets.json`.
-- SEO tooling: `scripts/seo-audit.ts <built folder> [--live URL]` audits a build; `scripts/indexnow.ts` (run by hand after a deploy, `--dry` first) tells Bing and other IndexNow engines which URLs changed. `scripts/make-icons.ts` and `scripts/make-og.ts` regenerate the icons and the default social card.
-- A service worker (`public/sw.js`) and manifest make the site installable and usable offline after the first visit (registered by `src/pwa.ts`). It stores only the site's own files; photos never reach it.
+- Live at https://photomaster.example (GitHub: Mridhul14350/PhotoMaster). Site pages: `/`, `/studio/`, one page per size (`/35x45-photo/`, `/50x70-photo/`, `/33x48-photo/`, `/51x51-photo/`, `/2x2-photo/`), `/about/`, `/privacy/`, `/terms/`, `/accessibility/`. All of them are in English only. `apps/web/scripts/prerender.ts` prerenders all generated pages, plus the sitemap, `robots.txt`, social cards in `dist/og/` and the presets at `dist/data/presets.json`.
+- SEO tooling: `apps/web/scripts/seo-audit.ts <built folder> [--live URL]` audits a build; `apps/web/scripts/indexnow.ts` (run by hand after a deploy, `--dry` first) tells Bing and other IndexNow engines which URLs changed. `apps/web/scripts/make-icons.ts` and `apps/web/scripts/make-og.ts` regenerate the icons and the default social card.
+- A service worker (`apps/web/public/sw.js`) and manifest make the site installable and usable offline after the first visit (registered by `apps/web/src/pwa.ts`). It stores only the site's own files; photos never reach it.
 - The host (Vercel) logs request data; the site sets no cookies and loads no third-party scripts. Fonts and models are self-hosted.
 
 ## Working here

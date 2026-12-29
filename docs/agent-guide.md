@@ -35,7 +35,7 @@ There are five presets, one per print size. Each has one standard head rule (and
 | `51x51` | 51 × 51 mm | 35–40 mm | not set |
 | `2x2` | 2 × 2 in (50.8 × 50.8 mm) | 25.4–34.925 mm (1–1⅜ in) | 28.575–34.925 mm (1⅛–1⅜ in) |
 
-Use the id as `--preset` (CLI) or `presetId` (MCP and projects). `getPreset(id)` in `src/core/presets.ts` returns a copy of one preset and throws `INVALID_PRESET` for any other id, including the six legacy ids (`us-passport`, `uk-passport`, `au-passport`, `general-id`, `us-online`, `uk-online`) and document ids. Every preset is print mode with `backgroundEdit` `unspecified`; the photo is cropped and sized, never retouched. `presets --json` (MCP `photomaster_presets`) lists the five presets and the four papers.
+Use the id as `--preset` (CLI) or `presetId` (MCP and projects). `getPreset(id)` in `apps/web/src/core/presets.ts` returns a copy of one preset and throws `INVALID_PRESET` for any other id, including the six legacy ids (`us-passport`, `uk-passport`, `au-passport`, `general-id`, `us-online`, `uk-online`) and document ids. Every preset is print mode with `backgroundEdit` `unspecified`; the photo is cropped and sized, never retouched. `presets --json` (MCP `photomaster_presets`) lists the five presets and the four papers.
 
 All crop and landmark coordinates are in **oriented original pixels**. `crop` is `{x,y,width,height}`. `landmarks` is `{centerX,crownY,eyesY,chinY}`. To propose a crop from manually reviewed landmarks:
 
@@ -80,7 +80,7 @@ The result carries `width`, `height`, `bytes`, `kb`, `kbBytes`, `minBytes`, `max
 
 ## The size dataset
 
-`PRESETS` and `PAPERS` (`src/core/presets.ts`, exported from `src/core/index.ts`) are the open spec data. `getPreset(id)` and `getPaper(id)` return copies. The built site serves the five presets as JSON at https://photomaster.example/data/presets.json. Each preset uses the `Preset` type in `src/core/types.ts`: `id`, `name`, `widthMm`, `heightMm`, `headMinMm`/`headMaxMm`, `eyeMinMm`/`eyeMaxMm` (eye line measured up from the bottom edge), `backgroundEdit`, `mode` and `editingPolicy`.
+`PRESETS` and `PAPERS` (`apps/web/src/core/presets.ts`, exported from `apps/web/src/core/index.ts`) are the open spec data. `getPreset(id)` and `getPaper(id)` return copies. The built site serves the five presets as JSON at https://photomaster.example/data/presets.json. Each preset uses the `Preset` type in `apps/web/src/core/types.ts`: `id`, `name`, `widthMm`, `heightMm`, `headMinMm`/`headMaxMm`, `eyeMinMm`/`eyeMaxMm` (eye line measured up from the bottom edge), `backgroundEdit`, `mode` and `editingPolicy`.
 
 - The ranges are the common published standard for each size, one rule per size. Do not describe them as any country's requirement.
 - `backgroundEdit` is `unspecified` for all five today. `forbidden` would make background replacement off by default and warn when it is turned on.
@@ -91,7 +91,7 @@ The result carries `width`, `height`, `bytes`, `kb`, `kbBytes`, `minBytes`, `max
 
 **Measurement checks** come back on `render`, `sheet` and `digital` as `checks`: `head`, `eyes`, `centre` and `resolution`, each `pass`, `fail` or `unknown`, with `valueMm`, `minMm`, `maxMm` or `ppi` and a plain message. They are measurements. A `fail` adds a line to `warnings`; the file is still written.
 
-**Photo analysis** is measure-only and never edits a photo. `analyzePhoto(input, expected?)` in `src/core/analysis.ts` takes RGBA pixels (plus an optional segmentation mask, face box and crop) and returns `PhotoCheck[]`: `background-even`, `background-shadow`, `background-colour`, `lighting-even`, `exposure`, `sharpness`. Each has `status` `pass`, `warn` or `unknown`, a `value` in percent or the unit the check describes, a `message` and a `tip`. In Node, `analyzeFile(path, {face?, crop?, expected?})` from `src/node/analysis.ts` reads a file; without a mask it reads the background from a border band, so pass `face` for the best result. The browser runs the same analysis with the on-device segmentation mask. It is not a CLI or MCP command yet. Present results as measurements with tips; expression, glasses and recency are for the person to check.
+**Photo analysis** is measure-only and never edits a photo. `analyzePhoto(input, expected?)` in `apps/web/src/core/analysis.ts` takes RGBA pixels (plus an optional segmentation mask, face box and crop) and returns `PhotoCheck[]`: `background-even`, `background-shadow`, `background-colour`, `lighting-even`, `exposure`, `sharpness`. Each has `status` `pass`, `warn` or `unknown`, a `value` in percent or the unit the check describes, a `message` and a `tip`. In Node, `analyzeFile(path, {face?, crop?, expected?})` from `tools/node-tools/src/analysis.ts` reads a file; without a mask it reads the background from a border band, so pass `face` for the best result. The browser runs the same analysis with the on-device segmentation mask. It is not a CLI or MCP command yet. Present results as measurements with tips; expression, glasses and recency are for the person to check.
 
 ## JSON and file safety
 

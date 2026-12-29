@@ -2,4 +2,4 @@
 set -eu
 photomaster_script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 photomaster_root=$(dirname -- "$photomaster_script_dir")
-exec "$photomaster_root/node_modules/.bin/tsx" "$photomaster_root/src/node/mcp.ts" "$@"
+exec "$photomaster_root/node_modules/.bin/tsx" "$photomaster_root/tools/node-tools/src/mcp.ts" "$@"

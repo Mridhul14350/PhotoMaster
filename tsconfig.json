@@ -16,10 +16,11 @@
     "types": ["node", "vite/client"]
   },
   "include": [
-    "src",
-    "scripts",
-    "tests",
-    "vite.config.ts",
+    "apps/web/src",
+    "tools/node-tools/src",
+    "apps/web/scripts",
+    "apps/web/tests",
+    "apps/web/vite.config.ts",
     "playwright.config.ts"
   ]
 }

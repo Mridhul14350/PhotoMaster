@@ -52,6 +52,12 @@ pnpm install && pnpm dev
 
 Open http://127.0.0.1:4319. Needs Node.js 24+ and pnpm 11+. `pnpm build` type-checks, builds and prerenders a static site into `dist/` (the home page, studio, size pages, legal pages, sitemap, social cards and the presets JSON). Other scripts: `pnpm typecheck`, `pnpm test` (core and Node tests, including real CLI and MCP processes), `pnpm test:e2e` (builds, then Playwright with installed Chrome).
 
+## Repository structure
+
+- `apps/web/`: the website, frontend photo logic, assets, site scripts and web tests.
+- `tools/node-tools/`: the Node CLI and MCP adapters, which currently import the photo core from `apps/web/src/core/`.
+- `services/print-agent/`: the Windows-first Python package foundation; it has no API or printer integration yet.
+
 ## For AI assistants (CLI and MCP)
 
 The website is the product. The command-line tool and MCP server are small extras that run the same TypeScript core on local files, with no network. There is no npm package: clone the repository and run `pnpm install`. Use the wrappers, not `pnpm`, so stdout stays clean.
@@ -74,7 +80,7 @@ Schemas, exit codes and MCP configuration: [docs/agent-guide.md](docs/agent-guid
 
 The open, MIT-licensed core of the project. The site, CLI and MCP all read the same TypeScript file, and the built site serves the presets as [JSON](https://photomaster.example/data/presets.json).
 
-- Presets and papers: `src/core/presets.ts` (`PRESETS`, `PAPERS`, `getPreset`, `getPaper`).
+- Presets and papers: `apps/web/src/core/presets.ts` (`PRESETS`, `PAPERS`, `getPreset`, `getPaper`).
 - Each preset: `id`, `name`, `widthMm`, `heightMm`, `headMinMm` and `headMaxMm`, `eyeMinMm` and `eyeMaxMm` (eye line measured up from the bottom edge, 2 × 2 in only), `backgroundEdit`, `mode` and `editingPolicy`.
 - Each size has one standard head rule. These are common published ranges, not any country's requirement.
 
@@ -82,7 +88,7 @@ The open, MIT-licensed core of the project. The site, CLI and MCP all read the s
 
 ## Contributing
 
-To change a size, edit `PRESETS` in `src/core/presets.ts`, then run `pnpm typecheck && pnpm test`. `pnpm build` regenerates the size pages and the presets JSON.
+To change a size, edit `PRESETS` in `apps/web/src/core/presets.ts`, then run `pnpm typecheck && pnpm test`. `pnpm build` regenerates the size pages and the presets JSON.
 
 Pull requests for the code and accessibility are welcome too. Keep photo handling on the device: no upload, analytics or third-party scripts.
 

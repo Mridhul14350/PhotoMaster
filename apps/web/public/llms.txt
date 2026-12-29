@@ -1,0 +1,57 @@
+# PhotoMaster
+
+Passport photos, sized exactly. Every measurement shown, your face never edited. A free, open-source (MIT) browser tool: your photo never leaves your device. No account, upload, watermark or paywall. We check sizes and positions; the issuing authority decides acceptance.
+
+PhotoMaster is an independent open-source project, not affiliated with or endorsed by any government or passport office.
+
+The website is the product. The CLI and MCP server below are thin extras for AI assistants working on local files. There is no npm package; clone https://github.com/Mridhul14350/PhotoMaster and run pnpm install.
+
+## Key links
+- [Live site](https://photomaster.example/): the photo studio and size guides.
+- [Presets (JSON)](https://photomaster.example/data/presets.json): the five size presets with head and eye ranges.
+- [35 × 45 mm photo](https://photomaster.example/35x45-photo/), [50 × 70 mm photo](https://photomaster.example/50x70-photo/), [33 × 48 mm photo](https://photomaster.example/33x48-photo/), [51 × 51 mm photo](https://photomaster.example/51x51-photo/), [2 × 2 in photo](https://photomaster.example/2x2-photo/).
+- [Source code](https://github.com/Mridhul14350/PhotoMaster) and [issues](https://github.com/Mridhul14350/PhotoMaster/issues).
+
+## What the site does
+- Five print sizes, one standard head rule each: 35 × 45 mm, 50 × 70 mm, 33 × 48 mm, 51 × 51 mm and 2 × 2 in (2 × 2 in also has an eye-line rule). The ranges are common published standards, not any country's requirement. One size page each, in English.
+- Auto-framing on the device, live measurements (head height, eye line, centring, resolution) and measure-only photo checks (background, shadow, lighting, exposure, sharpness).
+- Print sheets: 6-up 4x6 edge to edge, A4 and Letter with cut marks. Exact pixel and KB JPEG export for upload forms. Camera capture with hints.
+
+## Agent interfaces
+- Core: TypeScript exports from apps/web/src/core/index.ts.
+- CLI: ./scripts/photomaster with presets, inspect, crop, render, sheet, digital, project, layout. Always pass --json. Example: ./scripts/photomaster inspect --input /path/photo.jpg --preset 2x2 --json.
+- Render: ./scripts/photomaster render --input /path/photo.jpg --preset 2x2 --output /path/photo-sized.png --json. The format is inferred from the output extension (.jpg, .png, .pdf); a conflicting --format or an unsupported extension is an error (FORMAT_EXTENSION_MISMATCH).
+- Sheet: ./scripts/photomaster sheet --input /path/photo.jpg --preset 35x45 --paper 4x6 --output /path/sheet.pdf --json. Layout flags: --layout edge-to-edge|cut-marks (default edge-to-edge on 4x6, cut-marks on the other papers), --orientation auto|portrait|landscape (auto picks the direction that fits more photos), --photos N (default as many as fit, clamped to that), --fill centred|corner (default centred; corner leaves the blank paper in one area), --border-mm MM (default no border; 2 is usual) and --separator (dotted cut lines between photos).
+- Digital: ./scripts/photomaster digital --input /path/photo.jpg --preset 51x51 --width 600 --height 600 --max-kb 240 --kb-bytes 1000 --output /path/dv.jpg --json. One JPEG at exact pixels inside the KB range; never enlarges. Fails with LOW_RESOLUTION or FILE_SIZE_UNREACHABLE. Enter the pixel size and KB range your upload form asks for.
+- Browser handoff: ./scripts/photomaster project --input /path/photo.jpg --preset 35x45 --embed --output /path/handoff.photomaster.json --json.
+- MCP stdio: /absolute/path/to/photomaster/scripts/photomaster-mcp after pnpm install. Use the direct wrapper, not package-manager lifecycle commands, to keep stdout clean. Tools: photomaster_presets, photomaster_inspect, photomaster_crop, photomaster_layout, photomaster_render, photomaster_sheet, photomaster_digital, photomaster_project. MCP paths must be absolute. Sheet options are sheetStyle, sheetOrientation, sheetPhotos, sheetFill, sheetBorderMm and sheetSeparator; digital takes widthPx, heightPx, minKB, maxKB, kbBytes.
+- render, sheet and digital results include checks (head, eyes, centre, resolution measurements: pass, fail or unknown) and a warnings array; render and sheet add backgroundReplaced; digital adds fileChecks, bytes, kb, quality and padded. Head height and eye line are measurements, not blockers: a fail adds a warning and the file is still written. Relay warnings to the person.
+- Exit codes: 0 ok, 1 internal, 2 invalid command or data, 3 input problem (unsupported or unreadable photo), 4 output problem (exists, cannot write, would overwrite source or project). Errors are JSON: {"ok":false,"error":{"code","message"}}.
+- Photo analysis (background evenness, shadow and colour, lighting, exposure, sharpness) is measure-only and never edits a photo. It is a library function (analyzePhoto in apps/web/src/core/analysis.ts, analyzeFile in tools/node-tools/src/analysis.ts), not a CLI or MCP command yet.
+- Full schema, examples and safety semantics: docs/agent-guide.md in the repository.
+
+## Presets
+presets --json lists five size presets: 35x45 (35 × 45 mm, head 32–36 mm), 50x70 (50 × 70 mm, head 31–36 mm), 33x48 (33 × 48 mm, head 28–33 mm), 51x51 (51 × 51 mm, head 35–40 mm) and 2x2 (2 × 2 in, head 25.4–34.925 mm, eye line 28.575–34.925 mm from the bottom). Each size has one standard head rule: the common published range, not any country's requirement. Use the id as --preset or presetId. Any other id, including the old ids (us-passport, uk-passport, au-passport, general-id, us-online, uk-online), fails with INVALID_PRESET.
+
+Papers: 4x6, 5x7, a4, letter. Default 300 DPI. All coordinates use oriented source pixels.
+
+Notes to tell the person:
+- Background replacement never edits a face. It is off by default; outputs that use it carry the metadata note "Background replaced with PhotoMaster".
+
+## Preset data
+Open MIT data: apps/web/src/core/presets.ts (PRESETS and PAPERS, getPreset, getPaper). The built site serves the presets as JSON at /data/presets.json. Each preset has id, name, widthMm, heightMm, headMinMm, headMaxMm, eyeMinMm and eyeMaxMm (eye line measured up from the bottom edge), backgroundEdit, mode and editingPolicy. A size is changed in that one file; the size pages and the JSON follow on the next build. Wrong range: open an issue at https://github.com/Mridhul14350/PhotoMaster/issues and name the size and the source you checked.
+
+## Privacy and limits
+Your photo never leaves your device. No external calls, keys, cookies, analytics or third-party scripts; fonts and models are self-hosted. The host (Vercel) logs request data such as IP addresses, separately from photos. Sources: single-frame JPEG, PNG or WebP (HEIC and HEIF are refused), at most 20 MiB and 40 megapixels. Portable project version 1: JSON with source data URL, crop, presetId, dpi, paperId, sheetStyle, sheetOrientation, sheetPhotos, sheetFill, sheetBorderMm, sheetSeparator, format, optional landmarks (saved when set by hand or found by face detection) and background settings (the mask is kept only while background replacement is on); max 60 MiB. Project files contain the photo, settings, head positions when known, and the mask only while background replacement is on, so share them deliberately. Outputs require explicit paths, no overwrite by default; source and project files are always protected.
+
+## Site pages
+/, /studio/ (the app; not indexed), /about/, /privacy/, /terms/, /accessibility/, and one size page each: /35x45-photo/, /50x70-photo/, /33x48-photo/, /51x51-photo/, /2x2-photo/. The presets are also served as JSON at /data/presets.json. Pages are prerendered static HTML, so no script is needed to read them.
+
+Languages: the site is English only. The home page, studio, size pages and legal pages are in English.
+
+Discovery: /sitemap.xml lists the site's pages. /robots.txt allows search and AI crawlers. Changed URLs are announced to IndexNow engines with apps/web/scripts/indexnow.ts after a deploy.
+
+Offline: the site can be installed and works offline after the first visit (apps/web/public/sw.js caches only the site's own files; photos never reach it).
+
+## Limits of the checks
+Each size page states its standard head range. Geometric measurements do not decide acceptance. The person must check likeness, lighting, expression, recency and the current rules of the place they submit to.
