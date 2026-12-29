@@ -10,6 +10,7 @@ import { AboutPage } from "./pages/Info";
 import { AccessibilityPage, PrivacyPage, TermsPage } from "./pages/Legal";
 import { sizePages, type PageDef } from "./pages/SizePages";
 import { SIZES_UPDATED, absolute, sizePath, type Faq } from "./pages/content";
+import { PrintStudio } from "./print/PrintStudio";
 
 export interface HreflangLink {
   hreflang: string;
@@ -48,6 +49,11 @@ const STUDIO_META = {
   title: "Passport photo studio — PhotoMaster",
   description:
     "Frame, check and export a passport, visa or ID photo in your browser. Head and eye guides, exact sizes and print sheets. Your photo never leaves your device.",
+};
+const PRINT_STUDIO_META = {
+  title: "Photo Print Studio — PhotoMaster",
+  description:
+    "Prepare a photo for a compatible local Windows printer with PhotoMaster Print Studio. Choose paper, profile and print settings; your photo stays on this device.",
 };
 
 export function normalizePath(pathname: string): string {
@@ -303,6 +309,18 @@ function entries(): Map<string, Entry> {
       "Accessibility",
       () => <AccessibilityPage />,
     ),
+    {
+      path: "/print-studio/",
+      build: () => ({
+        ...withCommon("/print-studio/", {
+          ...PRINT_STUDIO_META,
+          canonical: absolute("/print-studio/"),
+          noindex: true,
+          ...localeMeta("/print-studio/"),
+        }),
+        element: <PrintStudio />,
+      }),
+    },
     ...sizePages().map(fromDef),
   ];
   cache = new Map(list.map((e) => [e.path, e]));

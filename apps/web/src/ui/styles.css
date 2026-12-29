@@ -291,6 +291,17 @@ p {
   font-weight: 500;
   white-space: nowrap;
 }
+.print-studio-nav-current {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  padding-inline-start: 18px;
+  border-inline-start: 1px solid var(--line);
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+}
 .app.studio-app .site-nav {
   flex: 1;
   margin-inline-start: 0;
@@ -314,6 +325,13 @@ p {
   text-decoration: underline;
 }
 @media (max-width: 560px) {
+  .print-studio-nav {
+    gap: 8px;
+  }
+  .print-studio-nav-current {
+    padding-inline-start: 8px;
+    font-size: 12px;
+  }
   .app.studio-app .site-header .wrap {
     gap: 10px;
     height: 56px;
@@ -685,5 +703,25 @@ p {
   .brand {
     font-size: 19px;
     gap: 8px;
+  }
+  .print-studio-header .wrap {
+    gap: 8px;
+    padding-inline: 12px;
+  }
+  .print-studio-header .brand {
+    gap: 6px;
+    font-size: 17px;
+  }
+  .print-studio-header .brand-mark {
+    width: 28px;
+    height: 28px;
+  }
+  .print-studio-header .site-nav {
+    gap: 6px;
+    font-size: 12px;
+  }
+  .print-studio-header .icon-button {
+    width: 38px;
+    height: 38px;
   }
 }

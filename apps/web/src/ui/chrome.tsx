@@ -67,7 +67,7 @@ export function SiteHeader({ force = false, path = "/" }: { force?: boolean; pat
   const t = strings(locale).chrome;
   const other = switchTargets(path).filter((x) => !x.current);
   return (
-    <header className="site-header">
+    <header className={`site-header${path === "/print-studio/" ? " print-studio-header" : ""}`}>
       <div className="wrap">
         <a href="/" className="brand" aria-label={t.homeLabel} {...toEnglish(locale)}>
           <BrandMark />
@@ -75,12 +75,24 @@ export function SiteHeader({ force = false, path = "/" }: { force?: boolean; pat
             PhotoMaster<span style={{ color: "var(--accent)" }}>.</span>
           </span>
         </a>
-        <nav className="site-nav" aria-label={t.mainNav}>
+        <nav
+          className={`site-nav${path === "/print-studio/" ? " print-studio-nav" : ""}`}
+          aria-label={t.mainNav}
+        >
           {path === "/studio/" ? (
             <span className="studio-nav-title">Passport Photo Studio</span>
           ) : (
             <a href="/studio/" {...toEnglish(locale)}>
               Studio
+            </a>
+          )}
+          {path === "/print-studio/" ? (
+            <span className="print-studio-nav-current" aria-current="page">
+              Print Studio
+            </span>
+          ) : (
+            <a className="nav-extra print-studio-nav-link" href="/print-studio/" {...toEnglish(locale)}>
+              Print Studio
             </a>
           )}
           <a className="nav-extra" href="/about/" {...toEnglish(locale)}>

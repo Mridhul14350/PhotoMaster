@@ -108,11 +108,13 @@ test.describe('static pages', () => {
   });
 
   test('utility pages are noindex and not in the sitemap; the 404 page is noindex', async ({ request }) => {
-    for (const path of ['/studio/']) {
+    for (const path of ['/studio/', '/print-studio/']) {
       const html = await (await request.get(path)).text();
       expect(html, path).toContain('<meta name="robots" content="noindex,follow"/>');
       expect(html, path).toContain(`<link rel="canonical" href="${SITE}${path}"/>`);
     }
+    const sitemapPaths = (await sitemapEntries(request)).map((entry) => entry.path);
+    expect(sitemapPaths).not.toContain('/print-studio/');
     // Vercel serves 404.html (with a 404 status) for unknown addresses; the preview server cannot, so read the file.
     expect(await (await request.get('/404.html')).text()).toContain('<meta name="robots" content="noindex"/>');
   });
