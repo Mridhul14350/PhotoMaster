@@ -92,6 +92,9 @@ export async function exchangePrintAgentHandoff(
   ) {
     throw new Error("Print Agent returned an invalid session");
   }
+  if (Date.parse(body.expiresAt) <= Date.now()) {
+    throw new Error("Print Agent returned an invalid session");
+  }
 
   return {
     apiBaseUrl,

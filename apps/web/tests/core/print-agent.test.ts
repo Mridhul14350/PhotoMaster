@@ -61,11 +61,12 @@ test("builds the registered agent URL only for the public Print Studio return UR
 
 test("exchanges a one-time handoff with the local session endpoint and rejects failed responses", async () => {
   const requests: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
+  const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
   const fetchImpl: typeof fetch = async (input, init) => {
     requests.push({ input, init });
     return new Response(JSON.stringify({
       sessionToken: "session-secret",
-      expiresAt: "2026-12-30T12:00:00.000Z",
+      expiresAt,
     }), { status: 200, headers: { "Content-Type": "application/json" } });
   };
 
@@ -87,7 +88,7 @@ test("exchanges a one-time handoff with the local session endpoint and rejects f
   assert.deepEqual(session, {
     apiBaseUrl: "http://127.0.0.1:43123",
     sessionToken: "session-secret",
-    expiresAt: "2026-12-30T12:00:00.000Z",
+    expiresAt,
   });
   assert.equal(JSON.stringify(session).includes("one-time-ticket"), false);
 
@@ -111,6 +112,19 @@ test("exchanges a one-time handoff with the local session endpoint and rejects f
         { status: 401 },
       ),
     ),
+  );
+  await assert.rejects(
+    exchangePrintAgentHandoff(
+      { port: 43123, ticket: "one-time-ticket" },
+      async () => new Response(
+        JSON.stringify({
+          sessionToken: "session-secret",
+          expiresAt: new Date(Date.now() - 60_000).toISOString(),
+        }),
+        { status: 200 },
+      ),
+    ),
+    /invalid session/,
   );
   await assert.rejects(
     exchangePrintAgentHandoff(
