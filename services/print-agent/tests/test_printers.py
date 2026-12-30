@@ -1,0 +1,222 @@
+import importlib.util
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+from photomaster_print.errors import AgentError
+from photomaster_print.models import (
+    ColorOwner,
+    FitMode,
+    PaperSizeOption,
+    PrintOption,
+    PrintSettings,
+    PrinterCapabilities,
+    PrinterSummary,
+    RenderingIntent,
+)
+from photomaster_print.printers.base import PrinterAdapter, PrinterService
+from photomaster_print.printers.windows import WindowsPrinterAdapter
+from photomaster_print.storage import StateStore
+
+
+SETTINGS = PrintSettings(
+    "Photo Printer",
+    "photo-4x6",
+    101.6,
+    152.4,
+    FitMode.FIT,
+    "photo-paper",
+    "high",
+    False,
+    None,
+    RenderingIntent.PERCEPTUAL,
+    ColorOwner.DRIVER,
+)
+CAPABILITIES = PrinterCapabilities(
+    [PaperSizeOption("photo-4x6", "4 x 6 in", 101.6, 152.4)],
+    [PrintOption("photo-paper", "Photo Paper")],
+    [PrintOption("high", "High")],
+    False,
+    [ColorOwner.DRIVER],
+)
+
+
+class FakePrinterAdapter(PrinterAdapter):
+    def __init__(self):
+        self.applied = []
+
+    def list_printers(self):
+        return [PrinterSummary("Photo Printer", True)]
+
+    def get_capabilities(self, printer_name):
+        if printer_name != "Photo Printer":
+            raise AgentError("PRINTER_NOT_FOUND", "Printer was not found.", 404)
+        return CAPABILITIES
+
+    def get_settings(self, printer_name):
+        if printer_name != "Photo Printer":
+            raise AgentError("PRINTER_NOT_FOUND", "Printer was not found.", 404)
+        return SETTINGS
+
+    def apply_settings(self, printer_name, settings):
+        self.applied.append((printer_name, settings))
+
+
+class PrinterServiceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.adapter = FakePrinterAdapter()
+        self.store = StateStore(Path(self.temp_dir.name) / "state.sqlite3")
+        self.service = PrinterService(self.adapter, self.store)
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def test_lists_printers_from_adapter(self):
+        self.assertEqual(self.service.list_printers(), [PrinterSummary("Photo Printer", True)])
+
+    def test_uses_installed_default_printer_settings_when_unsaved(self):
+        self.assertEqual(self.service.get_settings(), SETTINGS)
+        self.assertIsNone(self.store.get_settings("Photo Printer"))
+
+    def test_rejects_unknown_printer(self):
+        with self.assertRaises(AgentError) as raised:
+            self.service.get_capabilities("Unknown")
+
+        self.assertEqual(raised.exception.code, "PRINTER_NOT_FOUND")
+        self.assertEqual(raised.exception.status, 404)
+
+    def test_rejects_unsupported_settings_before_apply_or_persist(self):
+        invalid_settings = [
+            replace(SETTINGS, printer_name="Unknown"),
+            replace(SETTINGS, paper_size_id="unknown"),
+            replace(SETTINGS, width_mm=100),
+            replace(SETTINGS, width_mm=101.601),
+            replace(SETTINGS, media_type_id="unknown"),
+            replace(SETTINGS, quality_id="unknown"),
+            replace(SETTINGS, borderless=True),
+            replace(SETTINGS, color_owner=ColorOwner.APP),
+        ]
+
+        for invalid in invalid_settings:
+            with self.subTest(settings=invalid):
+                with self.assertRaises(AgentError):
+                    self.service.save_settings(invalid.printer_name, invalid)
+                self.assertEqual(self.adapter.applied, [])
+                self.assertIsNone(self.store.get_settings("Photo Printer"))
+
+    def test_applies_then_persists_valid_settings(self):
+        self.service.save_settings("Photo Printer", SETTINGS)
+
+        self.assertEqual(self.adapter.applied, [("Photo Printer", SETTINGS)])
+        self.assertEqual(self.store.get_settings("Photo Printer"), SETTINGS)
+
+
+class WindowsPrinterEnvironmentTests(unittest.TestCase):
+    @unittest.skipUnless(
+        importlib.util.find_spec("win32print"),
+        "Windows adapter hardware check skipped: pywin32 is unavailable; "
+        "injected fake-adapter tests cover printer service behavior.",
+    )
+    def test_windows_adapter_can_be_constructed_without_printing(self):
+        adapter = WindowsPrinterAdapter()
+        self.assertIsNotNone(adapter)
+
+
+class FakeWin32Con:
+    DC_PAPERS = 2
+    DC_PAPERSIZE = 3
+    DC_ENUMRESOLUTIONS = 13
+    DC_PAPERNAMES = 16
+    DC_MEDIATYPENAMES = 34
+    DC_MEDIATYPES = 35
+
+
+class FakeWin32Print:
+    PRINTER_ENUM_LOCAL = 2
+    PRINTER_ENUM_CONNECTIONS = 4
+
+    def __init__(self):
+        self.record = {
+            "pPrinterName": "Photo Printer",
+            "pPortName": "USB001",
+            "pDevMode": SimpleNamespace(
+                PaperSize=119,
+                MediaType=1,
+                PrintQuality=300,
+                YResolution=300,
+            ),
+        }
+
+    def GetDefaultPrinter(self):
+        return "Photo Printer"
+
+    def EnumPrinters(self, flags, name, level):
+        return [self.record]
+
+    def DeviceCapabilities(self, printer_name, port_name, capability):
+        self.assert_called_with = (printer_name, port_name)
+        return {
+            FakeWin32Con.DC_PAPERS: [119, 120],
+            FakeWin32Con.DC_PAPERNAMES: ["4 x 6", "Unknown size"],
+            FakeWin32Con.DC_PAPERSIZE: [(1016, 1524), (0, 0)],
+            FakeWin32Con.DC_MEDIATYPES: [1, 2],
+            FakeWin32Con.DC_MEDIATYPENAMES: ["Photo", "Glossy"],
+            FakeWin32Con.DC_ENUMRESOLUTIONS: [(300, 300), (600, 600)],
+        }.get(capability, [])
+
+
+class WindowsPrinterAdapterTests(unittest.TestCase):
+    def setUp(self):
+        self.api = FakeWin32Print()
+        self.adapter = WindowsPrinterAdapter(self.api, FakeWin32Con)
+
+    def test_lists_driver_printers_and_marks_only_the_default(self):
+        self.assertEqual(self.adapter.list_printers(), [PrinterSummary("Photo Printer", True)])
+
+    def test_reports_driver_options_and_unknown_paper_geometry_as_null(self):
+        self.assertEqual(
+            self.adapter.get_capabilities("Photo Printer"),
+            PrinterCapabilities(
+                [
+                    PaperSizeOption("119", "4 x 6", 101.6, 152.4),
+                    PaperSizeOption("120", "Unknown size", None, None),
+                ],
+                [PrintOption("1", "Photo"), PrintOption("2", "Glossy")],
+                [
+                    PrintOption("resolution:300x300", "300 × 300 dpi"),
+                    PrintOption("resolution:600x600", "600 × 600 dpi"),
+                ],
+                False,
+                [ColorOwner.DRIVER],
+            ),
+        )
+        self.assertEqual(self.api.assert_called_with, ("Photo Printer", "USB001"))
+
+    def test_reads_driver_default_settings_without_inventing_paper_geometry(self):
+        self.assertEqual(
+            self.adapter.get_settings("Photo Printer"),
+            replace(
+                SETTINGS,
+                paper_size_id="119",
+                media_type_id="1",
+                quality_id="resolution:300x300",
+            ),
+        )
+
+    def test_rejects_an_uninstalled_printer(self):
+        with self.assertRaises(AgentError) as raised:
+            self.adapter.get_capabilities("Unknown")
+
+        self.assertEqual(raised.exception.code, "PRINTER_NOT_FOUND")
+
+    def test_apply_settings_keeps_app_settings_without_changing_system_defaults(self):
+        self.adapter.apply_settings("Photo Printer", SETTINGS)
+
+        self.assertEqual(self.adapter.get_settings("Photo Printer"), SETTINGS)
+
+
+if __name__ == "__main__":
+    unittest.main()
