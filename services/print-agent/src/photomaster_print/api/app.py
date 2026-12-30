@@ -25,6 +25,13 @@ def _error_response(code: str, message: str, status: int) -> JSONResponse:
     )
 
 
+def _add_cors_headers(response: Response, request: Request, allowed_origin: str) -> Response:
+    if request.headers.get("origin") == allowed_origin:
+        response.headers["Access-Control-Allow-Origin"] = allowed_origin
+        response.headers["Vary"] = "Origin"
+    return response
+
+
 def _preflight_headers(request: Request) -> list[str] | None:
     requested_method = request.headers.get("access-control-request-method", "")
     if requested_method not in _ALLOWED_METHODS:
@@ -51,22 +58,38 @@ def create_app(
     app.include_router(create_router(application, handoffs))
 
     @app.exception_handler(AgentError)
-    async def agent_error_handler(_: Request, error: AgentError) -> JSONResponse:
-        return _error_response(error.code, error.message, error.status)
+    async def agent_error_handler(request: Request, error: AgentError) -> Response:
+        return _add_cors_headers(
+            _error_response(error.code, error.message, error.status),
+            request,
+            allowed_origin,
+        )
 
     @app.exception_handler(StarletteHTTPException)
-    async def http_error_handler(_: Request, error: StarletteHTTPException) -> JSONResponse:
+    async def http_error_handler(request: Request, error: StarletteHTTPException) -> Response:
         code = "NOT_FOUND" if error.status_code == 404 else "HTTP_ERROR"
         message = "The requested API route was not found." if error.status_code == 404 else "The API request could not be completed."
-        return _error_response(code, message, error.status_code)
+        return _add_cors_headers(
+            _error_response(code, message, error.status_code),
+            request,
+            allowed_origin,
+        )
 
     @app.exception_handler(RequestValidationError)
-    async def validation_error_handler(_: Request, __: RequestValidationError) -> JSONResponse:
-        return _error_response("INVALID_REQUEST_BODY", "The API request is invalid.", 400)
+    async def validation_error_handler(request: Request, _: RequestValidationError) -> Response:
+        return _add_cors_headers(
+            _error_response("INVALID_REQUEST_BODY", "The API request is invalid.", 400),
+            request,
+            allowed_origin,
+        )
 
     @app.exception_handler(Exception)
-    async def unexpected_error_handler(_: Request, __: Exception) -> JSONResponse:
-        return _error_response("INTERNAL_ERROR", "The local Print Agent could not complete the request.", 500)
+    async def unexpected_error_handler(request: Request, _: Exception) -> Response:
+        return _add_cors_headers(
+            _error_response("INTERNAL_ERROR", "The local Print Agent could not complete the request.", 500),
+            request,
+            allowed_origin,
+        )
 
     @app.middleware("http")
     async def exact_origin_auth(request: Request, call_next):
@@ -86,9 +109,7 @@ def create_app(
                     "The CORS preflight request is not allowed.",
                     403,
                 )
-            response = Response(status_code=204)
-            response.headers["Access-Control-Allow-Origin"] = allowed_origin
-            response.headers["Vary"] = "Origin"
+            response = _add_cors_headers(Response(status_code=204), request, allowed_origin)
             response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT"
             response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Session-Token"
             return response
@@ -97,15 +118,17 @@ def create_app(
         if not is_exchange:
             token = request.headers.get("x-session-token")
             if not token or not handoffs.validate_session(token, time.time()):
-                return _error_response(
-                    "SESSION_INVALID",
-                    "The print-agent session is missing or expired.",
-                    401,
+                return _add_cors_headers(
+                    _error_response(
+                        "SESSION_INVALID",
+                        "The print-agent session is missing or expired.",
+                        401,
+                    ),
+                    request,
+                    allowed_origin,
                 )
 
         response = await call_next(request)
-        response.headers["Access-Control-Allow-Origin"] = allowed_origin
-        response.headers["Vary"] = "Origin"
-        return response
+        return _add_cors_headers(response, request, allowed_origin)
 
     return app

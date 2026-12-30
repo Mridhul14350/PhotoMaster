@@ -1,6 +1,7 @@
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import quote
 
 from fastapi.testclient import TestClient
@@ -97,8 +98,11 @@ class FakeStateStore:
 class FakePrinters:
     def __init__(self):
         self.calls = []
+        self.list_error = False
 
     def list_printers(self):
+        if self.list_error:
+            raise RuntimeError("private internal failure")
         self.calls.append(("list_printers",))
         return [PrinterSummary(SETTINGS.printer_name, True)]
 
@@ -192,7 +196,8 @@ class PrintApiTests(unittest.TestCase):
         self.ticket = self.handoffs.create(time.time())
         from photomaster_print.api.app import create_app
 
-        self.client = TestClient(create_app(self.application, self.handoffs))
+        self.app = create_app(self.application, self.handoffs)
+        self.client = TestClient(self.app)
         exchanged = self.client.post(
             "/api/session/exchange",
             headers={"Origin": ORIGIN},
@@ -401,7 +406,35 @@ class PrintApiTests(unittest.TestCase):
             response = self.client.get("/api/printers", headers=headers)
             self.assertEqual(response.status_code, 401)
             self.assertEqual(response.json()["error"]["code"], "SESSION_INVALID")
+            self.assertEqual(response.headers["Access-Control-Allow-Origin"], ORIGIN)
+            self.assertEqual(response.headers["Vary"], "Origin")
+
+        future = time.time() + 30 * 60 + 1
+        with patch("photomaster_print.api.app.time.time", return_value=future):
+            response = self.client.get("/api/printers", headers=self.headers)
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json()["error"]["code"], "SESSION_INVALID")
+        self.assertEqual(response.headers["Access-Control-Allow-Origin"], ORIGIN)
+        self.assertEqual(response.headers["Vary"], "Origin")
         self.assertEqual(self.application.printers.calls, [])
+
+    def test_internal_error_response_is_structured_and_cors_readable(self):
+        self.application.printers.list_error = True
+        client = TestClient(self.app, raise_server_exceptions=False)
+        response = client.get("/api/printers", headers=self.headers)
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(
+            response.json(),
+            {
+                "error": {
+                    "code": "INTERNAL_ERROR",
+                    "message": "The local Print Agent could not complete the request.",
+                }
+            },
+        )
+        self.assertEqual(response.headers["Access-Control-Allow-Origin"], ORIGIN)
+        self.assertEqual(response.headers["Vary"], "Origin")
+        self.assertNotIn("private internal failure", response.text)
 
     def test_all_protected_routes_reject_missing_or_wrong_origin_before_services(self):
         for headers in (
@@ -412,6 +445,8 @@ class PrintApiTests(unittest.TestCase):
             response = self.client.get("/api/printers", headers=headers)
             self.assertEqual(response.status_code, 403)
             self.assertEqual(response.json()["error"]["code"], "ORIGIN_NOT_ALLOWED")
+            self.assertNotIn("Access-Control-Allow-Origin", response.headers)
+            self.assertNotIn("Vary", response.headers)
         self.assertEqual(self.application.printers.calls, [])
 
     def test_preflight_returns_exact_metadata_and_never_calls_application_services(self):
