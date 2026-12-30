@@ -1,21 +1,37 @@
-# PhotoMaster print agent
+# PhotoMaster Print Agent
 
-This is the package foundation for a future local, Windows-first print service. It currently exposes no API, image processing, printer discovery, driver integration, or print submission.
+The local Print Agent package provides shared API contracts for the planned
+Windows print service. It does not yet expose an API, process images, discover
+printers, or submit print jobs. Photos and other user data remain on the
+device; this service does not upload data or add analytics.
 
-Future responsibilities should stay separated:
+## Development setup
 
-- `api`: a local interface for the website, with a defined origin and request boundary.
-- `application`: print-job validation and orchestration independent of transport and printer vendors.
-- `imaging`: Python-side image processing, if introduced.
-- `printers`: platform-specific adapters, starting with Windows printer drivers.
+Python 3.10 or later is required. From this directory, install the package and
+its test dependencies with:
 
-Keep photo data on the user's device. This service must not upload photos or add analytics. Do not start a network listener or interact with printer drivers until those interfaces are implemented and covered by tests.
+```powershell
+python -m pip install -e ".[test]"
+```
 
-## Development
+On Windows, the platform-specific `pywin32` dependency is installed with the
+package. The service does not access printer drivers just by being installed
+or imported.
 
-The package has no runtime dependencies beyond Python's standard library. From this directory, install it with `python -m pip install -e .`. Run the package test with:
+Run the package tests with:
 
 ```powershell
 $env:PYTHONPATH = "src"
 python -m unittest discover -s tests -v
 ```
+
+## Planned commands
+
+Later implementation work will add explicit commands to run the local agent
+(`python -m photomaster_print serve`) and to register or remove the
+`photomaster-print` protocol for the current Windows user
+(`python -m photomaster_print install-protocol` and
+`python -m photomaster_print uninstall-protocol`). These commands are not
+available yet; installing this package does not start a listener or modify
+Windows protocol registration. A later CLI will also accept
+`python -m photomaster_print --launch-uri <uri>` for protocol launches.
