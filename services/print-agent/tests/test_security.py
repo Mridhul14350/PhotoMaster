@@ -113,6 +113,11 @@ class HandoffStoreTests(unittest.TestCase):
             401,
             lambda: store.exchange(consumed_ticket, ORIGIN, now=220),
         )
+        self.assert_agent_error(
+            "HANDOFF_INVALID",
+            401,
+            lambda: store.exchange(expired_ticket, ORIGIN, now=220),
+        )
         self.assertEqual(len(tickets), 254)
 
     def test_validate_session_prunes_expired_session_records(self):

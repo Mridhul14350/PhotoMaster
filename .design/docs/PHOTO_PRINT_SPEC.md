@@ -257,10 +257,15 @@ failures use a non-2xx response with this JSON shape:
 
 The `code` is exactly one of `HANDOFF_EXPIRED`, `HANDOFF_REUSED`, or
 `HANDOFF_INVALID`, for an expired, already-used, or invalid ticket,
-respectively. These errors do not include a session token. A rejected origin
-returns HTTP 403 with code `ORIGIN_NOT_ALLOWED`; an invalid, expired, or reused
-ticket returns HTTP 401. Ticket validation and consumption must be atomic so
-concurrent or repeated exchanges cannot succeed more than once.
+respectively, while the ticket record is retained. The agent retains each
+ticket through its 60-second lifetime and the following 60-second
+replay/expired-response window. At or after the pruning boundary
+(`ticket expiry + 60 seconds`), further exchanges return `HANDOFF_INVALID`,
+including for previously expired or consumed tickets. These errors do not
+include a session token. A rejected origin returns HTTP 403 with code
+`ORIGIN_NOT_ALLOWED`; an invalid, expired, or reused ticket returns HTTP 401.
+Ticket validation and consumption must be atomic so concurrent or repeated
+exchanges cannot succeed more than once.
 
 For browser CORS, the agent returns `Access-Control-Allow-Origin:
 https://photomaster.example` (never `*`) and `Vary: Origin` only for that exact
