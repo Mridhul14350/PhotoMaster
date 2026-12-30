@@ -195,6 +195,14 @@ def _profile_name(profile: bytes | None) -> str | None:
         return None
     try:
         description = ImageCms.getProfileDescription(ImageCms.ImageCmsProfile(io.BytesIO(profile)))
-        return description.strip() or "Embedded ICC profile"
+        description = description.strip()
+        if (
+            not description
+            or "/" in description
+            or "\\" in description
+            or re.match(r"^[A-Za-z]:", description)
+        ):
+            return "Embedded ICC profile"
+        return description
     except (ImageCms.PyCMSError, OSError, TypeError, ValueError):
         return "Embedded ICC profile"

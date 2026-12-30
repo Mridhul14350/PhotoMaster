@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image, ImageCms
 
@@ -52,6 +53,26 @@ class ImageStoreTests(unittest.TestCase):
         self.assertEqual(metadata.bit_depth, 8)
         self.assertTrue(metadata.embedded_profile_name)
         self.assertEqual(path.read_bytes(), source_bytes)
+
+    def test_path_like_embedded_profile_description_is_not_serialized(self):
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        path = self._save_image(
+            "profile.png",
+            Image.new("RGB", (11, 7)),
+            "PNG",
+            icc_profile=profile,
+        )
+        private_description = r"C:\Users\Alice\Local Photos\secret.icc"
+
+        with patch(
+            "photomaster_print.images.ImageCms.getProfileDescription",
+            return_value=private_description,
+        ):
+            metadata = self.store.open_image(path)
+
+        serialized = json.dumps(metadata.to_dict())
+        self.assertNotIn(private_description, serialized)
+        self.assertEqual(metadata.embedded_profile_name, "Embedded ICC profile")
 
     def test_reads_tiff_16_bit_metadata(self):
         path = self._save_image("sixteen.tiff", Image.new("I;16", (9, 5), 1024), "TIFF")

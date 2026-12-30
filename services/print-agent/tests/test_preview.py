@@ -5,6 +5,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -36,6 +37,26 @@ def _settings(width_mm=100, height_mm=150, fit_mode=FitMode.FIT):
 
 
 class PrintPageCompositionTests(unittest.TestCase):
+    def test_rejects_oversized_print_layout_before_allocating(self):
+        source = Image.new("RGB", (4, 4))
+        oversized = _settings(1000, 1000)
+        allocation_error = AgentError("ALLOCATION_ATTEMPTED", "allocation reached", 500)
+
+        with patch.object(Image.Image, "resize", side_effect=allocation_error):
+            with self.assertRaises(AgentError) as raised:
+                compose_print_page(source, oversized, (300, 300))
+
+        self.assertEqual(raised.exception.code, "PRINT_LAYOUT_TOO_LARGE")
+
+    def test_extreme_finite_paper_dimensions_return_structured_error(self):
+        source = Image.new("RGB", (4, 4))
+
+        with self.assertRaises((AgentError, OverflowError)) as raised:
+            compose_print_page(source, _settings(1e308, 100), (300, 300))
+
+        self.assertIsInstance(raised.exception, AgentError)
+        self.assertEqual(raised.exception.code, "PRINT_LAYOUT_TOO_LARGE")
+
     def test_composition_uses_exif_oriented_dimensions_for_placement_and_ppi(self):
         source = Image.new("RGB", (40, 20), "red")
         exif = Image.Exif()
@@ -143,11 +164,46 @@ class PreviewRendererTests(unittest.TestCase):
         self.assertTrue(result.preview_data_url.startswith("data:image/png;base64,"))
         preview_bytes = base64.b64decode(result.preview_data_url.split(",", 1)[1])
         with Image.open(io.BytesIO(preview_bytes)) as preview:
-            self.assertEqual(preview.size, (1200, 1600))
             self.assertLessEqual(max(preview.size), 1600)
+            self.assertAlmostEqual(preview.width / preview.height, 150 / 200, places=2)
             self.assertEqual(preview.getpixel((0, 0)), (0, 0, 255))
         self.assertEqual(result.ppi, 50.8)
         self.assertEqual(self.source.read_bytes(), self.source_bytes)
+
+    def test_preview_composes_large_paper_at_bounded_resolution(self):
+        settings = _settings(1000, 1000)
+        composed_at = []
+
+        def capture_composition(image, selected_settings, dpi):
+            composed_at.append(dpi)
+            width = round(selected_settings.width_mm / 25.4 * dpi[0])
+            height = round(selected_settings.height_mm / 25.4 * dpi[1])
+            self.assertLessEqual(max(width, height), 1600)
+            return compose_print_page(image, selected_settings, dpi)
+
+        with patch(
+            "photomaster_print.imaging.preview.compose_print_page",
+            side_effect=capture_composition,
+        ):
+            result = self.renderer.render(self.image_id, settings, False)
+
+        self.assertEqual(len(composed_at), 1)
+        preview_bytes = base64.b64decode(result.preview_data_url.split(",", 1)[1])
+        with Image.open(io.BytesIO(preview_bytes)) as preview:
+            self.assertLessEqual(max(preview.size), 1600)
+
+    def test_rejects_extreme_preview_layout_before_composition(self):
+        settings = _settings(1_000_000, 1_000_000)
+        composition_error = AgentError("COMPOSITION_ATTEMPTED", "composition reached", 500)
+
+        with patch(
+            "photomaster_print.imaging.preview.compose_print_page",
+            side_effect=composition_error,
+        ):
+            with self.assertRaises(AgentError) as raised:
+                self.renderer.render(self.image_id, settings, False)
+
+        self.assertEqual(raised.exception.code, "PREVIEW_LAYOUT_TOO_LARGE")
 
     def test_soft_proof_is_explicitly_false_with_a_color_warning(self):
         result = self.renderer.render(self.image_id, _settings(), True)
