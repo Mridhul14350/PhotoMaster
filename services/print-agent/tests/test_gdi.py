@@ -1,0 +1,328 @@
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from PIL import Image
+
+from photomaster_print.errors import AgentError
+from photomaster_print.images import ImageStore
+from photomaster_print.imaging.preview import compose_print_page
+from photomaster_print.jobs import JobService
+from photomaster_print.models import (
+    ColorOwner,
+    FitMode,
+    PaperSizeOption,
+    PrintJobStatus,
+    PrintOption,
+    PrintSettings,
+    PrinterCapabilities,
+    RenderingIntent,
+)
+from photomaster_print.printers.gdi import GDIPrintAdapter
+from photomaster_print.storage import StateStore
+
+
+SETTINGS = PrintSettings(
+    "Photo Printer",
+    "photo-4x6",
+    25.4,
+    50.8,
+    FitMode.FIT,
+    "photo-paper",
+    "high",
+    False,
+    None,
+    RenderingIntent.PERCEPTUAL,
+    ColorOwner.DRIVER,
+)
+GDI_SETTINGS = PrintSettings(
+    "Photo Printer",
+    "119",
+    25.4,
+    50.8,
+    FitMode.FIT,
+    "1",
+    "resolution:300x600",
+    False,
+    None,
+    RenderingIntent.PERCEPTUAL,
+    ColorOwner.DRIVER,
+)
+CAPABILITIES = PrinterCapabilities(
+    [PaperSizeOption("photo-4x6", "Custom photo paper", 25.4, 50.8)],
+    [PrintOption("photo-paper", "Photo Paper")],
+    [PrintOption("high", "High")],
+    False,
+    [ColorOwner.DRIVER],
+)
+
+
+class FakePrinterService:
+    def get_capabilities(self, printer_name):
+        return CAPABILITIES
+
+
+class FakeGdiContext:
+    def __init__(self):
+        self.calls = []
+        self.started_page = None
+
+    def StartDoc(self, name):
+        self.calls.append(("start_doc", name))
+
+    def StartPage(self):
+        self.calls.append(("start_page",))
+        if self.started_page is not None:
+            self.started_page()
+
+    def EndPage(self):
+        self.calls.append(("end_page",))
+
+    def EndDoc(self):
+        self.calls.append(("end_doc",))
+
+    def AbortDoc(self):
+        self.calls.append(("abort_doc",))
+
+    def DeleteDC(self):
+        self.calls.append(("delete_dc",))
+
+    def GetDeviceCaps(self, capability):
+        return {10: 300, 11: 600}[capability]
+
+    def GetHandleOutput(self):
+        return 17
+
+
+class FakeDevMode:
+    def __init__(self):
+        self.PaperSize = 1
+        self.Orientation = 1
+        self.MediaType = 1
+        self.PrintQuality = 300
+        self.YResolution = 300
+        self.Fields = 0
+
+
+class FakeWin32Print:
+    def __init__(self):
+        self.devmode = FakeDevMode()
+        self.abort_proc = None
+
+    def OpenPrinter(self, printer_name):
+        return printer_name
+
+    def GetPrinter(self, printer, level):
+        return {"pDevMode": self.devmode}
+
+    def ClosePrinter(self, printer):
+        pass
+
+    def SetAbortProc(self, hdc, callback):
+        self.abort_proc = callback
+
+
+class FakeWin32Gui:
+    def __init__(self):
+        self.created_with = None
+
+    def CreateDC(self, *args):
+        self.created_with = args
+        return 23
+
+
+class FakeWin32Ui:
+    def __init__(self):
+        self.context = FakeGdiContext()
+
+    def CreateDCFromHandle(self, handle):
+        return self.context
+
+
+class FakeImageWin:
+    def __init__(self):
+        self.drawn = []
+
+    def Dib(self, image):
+        owner = self
+
+        class FakeDib:
+            def draw(self, hdc, target):
+                owner.drawn.append((image, hdc, target))
+
+        return FakeDib()
+
+
+def _gdi_adapter():
+    printer = FakeWin32Print()
+    ui = FakeWin32Ui()
+    gui = FakeWin32Gui()
+    con = SimpleNamespace(
+        LOGPIXELSX=10,
+        LOGPIXELSY=11,
+        DMORIENT_LANDSCAPE=2,
+        DMORIENT_PORTRAIT=1,
+        DM_PAPERSIZE=1,
+        DM_ORIENTATION=2,
+        DM_MEDIATYPE=4,
+        DM_PRINTQUALITY=8,
+        DM_YRESOLUTION=16,
+    )
+    imagewin = FakeImageWin()
+    adapter = GDIPrintAdapter(printer, ui, gui, con, imagewin)
+    return adapter, printer, ui, gui, imagewin, con
+
+
+class GdiComposerIntegrationTests(unittest.TestCase):
+    def test_job_submission_uses_shared_composer_at_selected_printer_dpi(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            photo = root / "photo.png"
+            Image.new("RGB", (20, 30), "blue").save(photo)
+            image_store = ImageStore()
+            image_id = image_store.open_image(photo).id
+            state_store = StateStore(root / "state.sqlite3")
+
+            class CapturingAdapter:
+                can_cancel = True
+
+                def __init__(self):
+                    self.page = None
+                    self.dpi = (100, 200)
+
+                def get_resolution(self, settings):
+                    return self.dpi
+
+                def submit(self, page, settings, progress, cancelled):
+                    self.page = page
+                    progress(100)
+
+            adapter = CapturingAdapter()
+            service = JobService(image_store, FakePrinterService(), adapter, state_store)
+            original_composer = compose_print_page
+            with patch(
+                "photomaster_print.imaging.preview.compose_print_page",
+                wraps=original_composer,
+            ) as composer:
+                # JobService must call the one shared physical-layout function.
+                queued = service.create(image_id, SETTINGS)
+                deadline = time.monotonic() + 3
+                while service.get(queued.id).status not in (
+                    PrintJobStatus.COMPLETED,
+                    PrintJobStatus.FAILED,
+                ) and time.monotonic() < deadline:
+                    time.sleep(0.005)
+
+            job = service.get(queued.id)
+            self.assertEqual(job.status, PrintJobStatus.COMPLETED)
+            composer.assert_called_once()
+            self.assertEqual(composer.call_args.args[1], SETTINGS)
+            self.assertEqual(composer.call_args.args[2], (100, 200))
+            self.assertEqual(adapter.page.size, (100, 400))
+
+
+class GDIPrintAdapterTests(unittest.TestCase):
+    def test_reports_cancellation_unavailable_when_gdi_abort_callback_is_missing(self):
+        printer = FakeWin32Print()
+        printer.SetAbortProc = None
+
+        adapter = GDIPrintAdapter(
+            printer,
+            FakeWin32Ui(),
+            FakeWin32Gui(),
+            SimpleNamespace(),
+            FakeImageWin(),
+        )
+
+        self.assertFalse(adapter.can_cancel)
+
+    def test_uses_driver_settings_before_returning_actual_dc_resolution(self):
+        adapter, _, ui, gui, _, con = _gdi_adapter()
+        settings = PrintSettings(
+            SETTINGS.printer_name,
+            "119",
+            50.8,
+            25.4,
+            FitMode.FIT,
+            "1",
+            "resolution:600x300",
+            False,
+            None,
+            RenderingIntent.PERCEPTUAL,
+            ColorOwner.DRIVER,
+        )
+
+        dpi = adapter.get_resolution(settings)
+
+        self.assertEqual(dpi, (300, 600))
+        devmode = gui.created_with[3]
+        self.assertEqual(gui.created_with[:3], ("WINSPOOL", settings.printer_name, None))
+        self.assertEqual(devmode.PaperSize, 119)
+        self.assertEqual(devmode.Orientation, con.DMORIENT_LANDSCAPE)
+        self.assertEqual(devmode.MediaType, 1)
+        self.assertEqual((devmode.PrintQuality, devmode.YResolution), (600, 300))
+        self.assertEqual(
+            devmode.Fields,
+            con.DM_PAPERSIZE
+            | con.DM_ORIENTATION
+            | con.DM_MEDIATYPE
+            | con.DM_PRINTQUALITY
+            | con.DM_YRESOLUTION,
+        )
+        self.assertEqual(ui.context.calls, [])
+
+    def test_submits_full_composed_page_through_gdi_without_a_dialog(self):
+        adapter, _, ui, _, imagewin, _ = _gdi_adapter()
+        adapter.get_resolution(GDI_SETTINGS)
+        page = Image.new("RGB", (20, 40), "blue")
+        progress = []
+
+        adapter.submit(page, GDI_SETTINGS, progress.append, threading.Event())
+
+        self.assertEqual(
+            [call[0] for call in ui.context.calls],
+            ["start_doc", "start_page", "end_page", "end_doc", "delete_dc"],
+        )
+        self.assertEqual(imagewin.drawn, [(page, 17, (0, 0, 20, 40))])
+        self.assertEqual(progress, [10, 50, 95])
+
+    def test_cancellation_after_page_start_aborts_without_drawing(self):
+        adapter, _, ui, _, imagewin, _ = _gdi_adapter()
+        adapter.get_resolution(GDI_SETTINGS)
+        cancelled = threading.Event()
+        ui.context.started_page = cancelled.set
+
+        adapter.submit(Image.new("RGB", (20, 40)), GDI_SETTINGS, lambda _: None, cancelled)
+
+        self.assertIn(("abort_doc",), ui.context.calls)
+        self.assertFalse(imagewin.drawn)
+        self.assertNotIn(("end_doc",), ui.context.calls)
+
+    def test_borderless_is_not_silently_ignored(self):
+        adapter, _, _, _, _, _ = _gdi_adapter()
+        borderless = PrintSettings(
+            GDI_SETTINGS.printer_name,
+            GDI_SETTINGS.paper_size_id,
+            GDI_SETTINGS.width_mm,
+            GDI_SETTINGS.height_mm,
+            GDI_SETTINGS.fit_mode,
+            GDI_SETTINGS.media_type_id,
+            GDI_SETTINGS.quality_id,
+            True,
+            GDI_SETTINGS.profile_id,
+            GDI_SETTINGS.rendering_intent,
+            GDI_SETTINGS.color_owner,
+        )
+
+        with self.assertRaises(AgentError) as raised:
+            adapter.get_resolution(borderless)
+
+        self.assertEqual(raised.exception.code, "PRINTER_SETTINGS_UNAVAILABLE")
+
+
+if __name__ == "__main__":
+    unittest.main()

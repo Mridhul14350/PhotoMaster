@@ -1,0 +1,248 @@
+"""Windows GDI print submission using the validated driver settings."""
+
+import copy
+import re
+import threading
+from collections.abc import Callable
+from typing import Protocol
+
+from PIL import Image
+
+from ..errors import AgentError
+from ..models import PrintSettings
+
+
+_RESOLUTION = re.compile(r"^resolution:(\d+)x(\d+)$")
+
+
+class PrintAdapter(Protocol):
+    can_cancel: bool
+
+    def get_resolution(self, settings: PrintSettings) -> tuple[int, int]:
+        ...
+
+    def submit(
+        self,
+        page: Image.Image,
+        settings: PrintSettings,
+        progress: Callable[[int], None],
+        cancelled: threading.Event,
+    ) -> None:
+        ...
+
+
+class GDIPrintAdapter:
+    def __init__(
+        self,
+        win32print_module=None,
+        win32ui_module=None,
+        win32gui_module=None,
+        win32con_module=None,
+        imagewin_module=None,
+    ) -> None:
+        try:
+            if win32print_module is None:
+                import win32print as win32print_module
+            if win32ui_module is None:
+                import win32ui as win32ui_module
+            if win32gui_module is None:
+                import win32gui as win32gui_module
+            if win32con_module is None:
+                import win32con as win32con_module
+            if imagewin_module is None:
+                from PIL import ImageWin as imagewin_module
+        except ImportError as error:
+            raise AgentError(
+                "PRINTER_SUPPORT_UNAVAILABLE",
+                "Windows GDI printing requires pywin32.",
+                503,
+            ) from error
+
+        self._win32print = win32print_module
+        self._win32ui = win32ui_module
+        self._win32gui = win32gui_module
+        self._win32con = win32con_module
+        self._imagewin = imagewin_module
+        self.can_cancel = callable(getattr(self._win32print, "SetAbortProc", None))
+        self._lock = threading.Lock()
+        self._dc = None
+
+    def get_resolution(self, settings: PrintSettings) -> tuple[int, int]:
+        self._close_dc()
+        dc = None
+        try:
+            devmode = self._configured_devmode(settings)
+            handle = self._win32gui.CreateDC("WINSPOOL", settings.printer_name, None, devmode)
+            dc = self._win32ui.CreateDCFromHandle(handle)
+            dpi = (
+                int(dc.GetDeviceCaps(self._win32con.LOGPIXELSX)),
+                int(dc.GetDeviceCaps(self._win32con.LOGPIXELSY)),
+            )
+            if dpi[0] <= 0 or dpi[1] <= 0:
+                raise ValueError("driver returned invalid resolution")
+        except AgentError:
+            if dc is not None:
+                try:
+                    dc.DeleteDC()
+                except Exception:
+                    pass
+            raise
+        except Exception as error:
+            if dc is not None:
+                try:
+                    dc.DeleteDC()
+                except Exception:
+                    pass
+            raise AgentError(
+                "PRINTER_SETTINGS_UNAVAILABLE",
+                "The selected printer settings could not be applied.",
+                503,
+            ) from error
+        with self._lock:
+            self._dc = dc
+        return dpi
+
+    def submit(
+        self,
+        page: Image.Image,
+        settings: PrintSettings,
+        progress: Callable[[int], None],
+        cancelled: threading.Event,
+    ) -> None:
+        with self._lock:
+            dc = self._dc
+            self._dc = None
+        if dc is None:
+            raise AgentError(
+                "PRINTER_SETTINGS_UNAVAILABLE",
+                "Printer resolution must be selected before submission.",
+                503,
+            )
+
+        document_started = False
+
+        def abort_proc(*_args):
+            return not cancelled.is_set()
+
+        try:
+            hdc = dc.GetHandleOutput()
+            if cancelled.is_set():
+                return
+            if self.can_cancel:
+                self._win32print.SetAbortProc(hdc, abort_proc)
+            dc.StartDoc("PhotoMaster print job")
+            document_started = True
+            progress(10)
+            if cancelled.is_set():
+                dc.AbortDoc()
+                document_started = False
+                return
+            dc.StartPage()
+            progress(50)
+            if cancelled.is_set():
+                dc.AbortDoc()
+                document_started = False
+                return
+            dib = self._imagewin.Dib(page)
+            dib.draw(hdc, (0, 0, page.width, page.height))
+            if cancelled.is_set():
+                dc.AbortDoc()
+                document_started = False
+                return
+            dc.EndPage()
+            dc.EndDoc()
+            document_started = False
+            progress(95)
+        except Exception as error:
+            if document_started:
+                try:
+                    dc.AbortDoc()
+                except Exception:
+                    pass
+            if cancelled.is_set():
+                return
+            raise AgentError(
+                "PRINT_SUBMISSION_FAILED",
+                "The selected printer could not complete the print job.",
+                503,
+            ) from error
+        finally:
+            try:
+                dc.DeleteDC()
+            except Exception:
+                pass
+
+    def _configured_devmode(self, settings: PrintSettings):
+        if settings.borderless:
+            raise AgentError(
+                "PRINTER_SETTINGS_UNAVAILABLE",
+                "The driver's borderless option cannot be applied for this print job.",
+                503,
+            )
+        try:
+            paper_size = int(settings.paper_size_id)
+            media_type = int(settings.media_type_id)
+        except (TypeError, ValueError) as error:
+            raise AgentError(
+                "PRINTER_SETTINGS_UNAVAILABLE",
+                "The selected paper or media option cannot be applied by this driver.",
+                503,
+            ) from error
+
+        quality_match = _RESOLUTION.fullmatch(settings.quality_id)
+        if quality_match is not None:
+            print_quality, y_resolution = map(int, quality_match.groups())
+        else:
+            try:
+                print_quality = int(settings.quality_id)
+            except (TypeError, ValueError) as error:
+                raise AgentError(
+                    "PRINTER_SETTINGS_UNAVAILABLE",
+                    "The selected print quality cannot be applied by this driver.",
+                    503,
+                ) from error
+            y_resolution = None
+
+        printer = self._win32print.OpenPrinter(settings.printer_name)
+        try:
+            current = self._win32print.GetPrinter(printer, 2).get("pDevMode")
+            if current is None:
+                raise AgentError(
+                    "PRINTER_SETTINGS_UNAVAILABLE",
+                    "The printer driver did not provide settings for this print job.",
+                    503,
+                )
+            devmode = copy.copy(current)
+        finally:
+            self._win32print.ClosePrinter(printer)
+
+        landscape = settings.width_mm > settings.height_mm
+        devmode.PaperSize = paper_size
+        devmode.Orientation = (
+            self._win32con.DMORIENT_LANDSCAPE
+            if landscape
+            else self._win32con.DMORIENT_PORTRAIT
+        )
+        devmode.MediaType = media_type
+        devmode.PrintQuality = print_quality
+        fields = (
+            self._win32con.DM_PAPERSIZE
+            | self._win32con.DM_ORIENTATION
+            | self._win32con.DM_MEDIATYPE
+            | self._win32con.DM_PRINTQUALITY
+        )
+        if y_resolution is not None:
+            devmode.YResolution = y_resolution
+            fields |= self._win32con.DM_YRESOLUTION
+        devmode.Fields = devmode.Fields | fields
+        return devmode
+
+    def _close_dc(self) -> None:
+        with self._lock:
+            dc = self._dc
+            self._dc = None
+        if dc is not None:
+            try:
+                dc.DeleteDC()
+            except Exception:
+                pass

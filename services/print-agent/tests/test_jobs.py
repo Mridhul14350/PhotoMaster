@@ -1,0 +1,275 @@
+import tempfile
+import threading
+import time
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+from PIL import Image
+
+from photomaster_print.errors import AgentError
+from photomaster_print.images import ImageStore
+from photomaster_print.models import (
+    ColorOwner,
+    FitMode,
+    PaperSizeOption,
+    PrintJobStatus,
+    PrintOption,
+    PrintSettings,
+    PrinterCapabilities,
+    RenderingIntent,
+)
+from photomaster_print.storage import StateStore
+from photomaster_print.jobs import JobService
+
+
+SETTINGS = PrintSettings(
+    "Photo Printer",
+    "photo-4x6",
+    101.6,
+    152.4,
+    FitMode.FIT,
+    "photo-paper",
+    "high",
+    False,
+    "local-profile",
+    RenderingIntent.PERCEPTUAL,
+    ColorOwner.DRIVER,
+)
+CAPABILITIES = PrinterCapabilities(
+    [PaperSizeOption("photo-4x6", "4 x 6 in", 101.6, 152.4)],
+    [PrintOption("photo-paper", "Photo Paper")],
+    [PrintOption("high", "High")],
+    False,
+    [ColorOwner.DRIVER],
+)
+
+
+class FakePrinterService:
+    def __init__(self, capabilities=CAPABILITIES):
+        self.capabilities = capabilities
+
+    def get_capabilities(self, printer_name):
+        if printer_name != SETTINGS.printer_name:
+            raise AgentError("PRINTER_NOT_FOUND", "Printer was not found.", 404)
+        return self.capabilities
+
+
+class FakePrintAdapter:
+    can_cancel = True
+
+    def __init__(self):
+        self.resolution = (254, 254)
+        self.resolution_entered = threading.Event()
+        self.resolution_release = threading.Event()
+        self.submit_entered = threading.Event()
+        self.submission_release = threading.Event()
+        self.exception_release = threading.Event()
+        self.raise_on_submit = None
+        self.submitted = []
+
+    def get_resolution(self, settings):
+        self.resolution_entered.set()
+        if self.resolution_release.is_set():
+            return self.resolution
+        return self.resolution
+
+    def submit(self, page, settings, progress, cancelled):
+        self.submitted.append((page, settings))
+        self.submit_entered.set()
+        progress(37)
+        if self.raise_on_submit is not None:
+            self.exception_release.wait()
+            raise self.raise_on_submit
+        self.submission_release.wait(2)
+
+
+class JobServiceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        root = Path(self.temp_dir.name)
+        self.image_path = root / "photo.png"
+        Image.new("RGB", (20, 30), "blue").save(self.image_path)
+        self.images = ImageStore()
+        self.image_id = self.images.open_image(self.image_path).id
+        self.database = root / "state.sqlite3"
+        self.store = StateStore(self.database)
+        self.adapter = FakePrintAdapter()
+        self.adapter.submission_release.set()
+        self.service = JobService(
+            self.images,
+            FakePrinterService(),
+            self.adapter,
+            self.store,
+        )
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def wait_for_status(self, job_id, status):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            job = self.service.get(job_id)
+            if job.status is status:
+                return job
+            time.sleep(0.005)
+        self.fail(f"job did not reach {status.value}")
+
+    def test_valid_job_returns_queued_then_reports_progress_and_completion(self):
+        self.adapter.submission_release.clear()
+
+        queued = self.service.create(self.image_id, SETTINGS)
+        self.assertEqual(queued.status, PrintJobStatus.QUEUED)
+        self.adapter.submit_entered.wait(2)
+        printing = self.service.get(queued.id)
+        self.assertEqual(printing.status, PrintJobStatus.PRINTING)
+        self.assertEqual(printing.progress_percent, 37)
+
+        self.adapter.submission_release.set()
+        completed = self.wait_for_status(queued.id, PrintJobStatus.COMPLETED)
+
+        self.assertEqual(completed.progress_percent, 100)
+        self.assertFalse(completed.can_cancel)
+        logs = StateStore(self.database).list_print_logs()
+        self.assertEqual(len(logs), 1)
+        self.assertEqual(logs[0].job_status, PrintJobStatus.COMPLETED)
+        self.assertEqual(logs[0].image_file_name, "photo.png")
+        self.assertEqual(logs[0].printer_name, SETTINGS.printer_name)
+
+    def test_invalid_settings_never_reach_the_print_adapter(self):
+        invalid = replace(SETTINGS, paper_size_id="unknown")
+
+        with self.assertRaises(AgentError) as raised:
+            self.service.create(self.image_id, invalid)
+
+        self.assertEqual(raised.exception.code, "UNSUPPORTED_PRINT_SETTINGS")
+        self.assertEqual(self.adapter.submitted, [])
+        self.assertFalse(self.adapter.resolution_entered.is_set())
+
+    def test_invalid_fit_mode_never_reaches_the_print_adapter(self):
+        invalid = replace(SETTINGS, fit_mode="sideways")
+
+        try:
+            queued = self.service.create(self.image_id, invalid)
+        except AgentError as error:
+            self.assertEqual(error.code, "INVALID_PRINT_SETTINGS")
+        else:
+            self.wait_for_status(queued.id, PrintJobStatus.FAILED)
+            self.fail("invalid fit mode was accepted for a print job")
+        self.assertFalse(self.adapter.resolution_entered.is_set())
+        self.assertEqual(self.adapter.submitted, [])
+
+    def test_driver_exception_becomes_failed_with_user_readable_error_and_log(self):
+        self.adapter.raise_on_submit = RuntimeError("private driver detail")
+        self.adapter.exception_release.set()
+
+        queued = self.service.create(self.image_id, SETTINGS)
+        failed = self.wait_for_status(queued.id, PrintJobStatus.FAILED)
+
+        self.assertTrue(failed.error_message)
+        self.assertNotIn("private driver detail", failed.error_message)
+        self.assertEqual(StateStore(self.database).list_print_logs()[0].job_status, PrintJobStatus.FAILED)
+
+    def test_cancel_before_submission_stops_job_and_persists_cancelled_log(self):
+        self.adapter.resolution_entered.clear()
+        self.adapter.resolution_release.clear()
+        self.adapter.get_resolution = self.block_resolution
+
+        queued = self.service.create(self.image_id, SETTINGS)
+        self.assertTrue(self.adapter.resolution_entered.wait(2))
+        self.service.cancel(queued.id)
+        self.adapter.resolution_release.set()
+        cancelled = self.wait_for_status(queued.id, PrintJobStatus.CANCELLED)
+
+        self.assertFalse(self.adapter.submitted)
+        self.assertFalse(cancelled.can_cancel)
+        self.assertEqual(StateStore(self.database).list_print_logs()[0].job_status, PrintJobStatus.CANCELLED)
+
+    def test_job_remains_cancellable_before_submission_without_driver_abort_support(self):
+        self.adapter.can_cancel = False
+        self.adapter.resolution_entered.clear()
+        self.adapter.resolution_release.clear()
+        self.adapter.get_resolution = self.block_resolution
+
+        queued = self.service.create(self.image_id, SETTINGS)
+        self.assertTrue(self.adapter.resolution_entered.wait(2))
+        cancel_response = self.service.cancel(queued.id)
+        self.adapter.resolution_release.set()
+
+        terminal = self.wait_for_status(queued.id, PrintJobStatus.CANCELLED)
+
+        self.assertTrue(queued.can_cancel)
+        self.assertTrue(cancel_response.can_cancel)
+        self.assertEqual(terminal.status, PrintJobStatus.CANCELLED)
+
+    def test_uninterruptible_submission_reports_can_cancel_false(self):
+        self.adapter.can_cancel = False
+        self.adapter.submission_release.clear()
+
+        queued = self.service.create(self.image_id, SETTINGS)
+        self.assertTrue(self.adapter.submit_entered.wait(2))
+
+        printing = self.service.get(queued.id)
+        cancel_response = self.service.cancel(queued.id)
+        self.adapter.submission_release.set()
+        completed = self.wait_for_status(queued.id, PrintJobStatus.COMPLETED)
+
+        self.assertFalse(printing.can_cancel)
+        self.assertFalse(cancel_response.can_cancel)
+        self.assertEqual(completed.status, PrintJobStatus.COMPLETED)
+
+    def block_resolution(self, settings):
+        self.adapter.resolution_entered.set()
+        self.adapter.resolution_release.wait(2)
+        return self.adapter.resolution
+
+    def test_cancel_during_submission_wins_over_adapter_exception_race(self):
+        self.adapter.raise_on_submit = RuntimeError("driver stopped")
+        self.adapter.submission_release.clear()
+
+        queued = self.service.create(self.image_id, SETTINGS)
+        self.assertTrue(self.adapter.submit_entered.wait(2))
+        self.service.cancel(queued.id)
+        self.adapter.exception_release.set()
+        cancelled = self.wait_for_status(queued.id, PrintJobStatus.CANCELLED)
+
+        self.assertEqual(cancelled.status, PrintJobStatus.CANCELLED)
+        self.assertEqual(StateStore(self.database).list_print_logs()[0].job_status, PrintJobStatus.CANCELLED)
+
+    def test_only_one_queued_or_printing_job_is_allowed(self):
+        self.adapter.submission_release.clear()
+        first = self.service.create(self.image_id, SETTINGS)
+        self.assertTrue(self.adapter.submit_entered.wait(2))
+
+        with self.assertRaises(AgentError) as raised:
+            self.service.create(self.image_id, SETTINGS)
+
+        self.assertEqual(raised.exception.code, "JOB_ALREADY_ACTIVE")
+        self.assertEqual(raised.exception.status, 409)
+        self.adapter.submission_release.set()
+        self.wait_for_status(first.id, PrintJobStatus.COMPLETED)
+
+    def test_terminal_state_is_not_visible_until_terminal_log_is_persisted(self):
+        self.adapter.submission_release.clear()
+        log_started = threading.Event()
+        log_release = threading.Event()
+        add_log = self.store.add_print_log
+
+        def block_terminal_log(entry):
+            log_started.set()
+            log_release.wait(2)
+            add_log(entry)
+
+        self.store.add_print_log = block_terminal_log
+        queued = self.service.create(self.image_id, SETTINGS)
+        self.assertTrue(self.adapter.submit_entered.wait(2))
+        self.adapter.submission_release.set()
+        self.assertTrue(log_started.wait(2))
+
+        self.assertEqual(self.service.get(queued.id).status, PrintJobStatus.PRINTING)
+        log_release.set()
+        self.assertEqual(self.wait_for_status(queued.id, PrintJobStatus.COMPLETED).status, PrintJobStatus.COMPLETED)
+
+
+if __name__ == "__main__":
+    unittest.main()

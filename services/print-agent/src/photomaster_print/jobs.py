@@ -1,0 +1,270 @@
+"""Bounded asynchronous print-job orchestration."""
+
+import math
+import threading
+import uuid
+from dataclasses import replace
+from datetime import datetime
+from pathlib import Path
+
+from PIL import Image
+
+from .errors import AgentError
+from .images import ImageStore
+from .imaging import preview
+from .models import (
+    ColorOwner,
+    FitMode,
+    PrintJob,
+    PrintJobStatus,
+    PrintLogEntry,
+    PrintSettings,
+    RenderingIntent,
+)
+from .printers.base import PrinterService
+from .printers.gdi import PrintAdapter
+from .storage import StateStore
+
+
+class JobService:
+    """Runs no more than one queued or printing job per agent process."""
+
+    def __init__(
+        self,
+        image_store: ImageStore,
+        printer_service: PrinterService,
+        adapter: PrintAdapter,
+        store: StateStore,
+    ) -> None:
+        self._image_store = image_store
+        self._printer_service = printer_service
+        self._adapter = adapter
+        self._store = store
+        self._lock = threading.RLock()
+        self._jobs: dict[str, PrintJob] = {}
+        self._cancel_events: dict[str, threading.Event] = {}
+        self._job_details: dict[str, tuple[str, PrintSettings, str]] = {}
+        self._active_job_id: str | None = None
+
+    def create(self, image_id: str, settings: PrintSettings) -> PrintJob:
+        with self._lock:
+            if self._active_job_id is not None:
+                active = self._jobs[self._active_job_id]
+                if active.status in (PrintJobStatus.QUEUED, PrintJobStatus.PRINTING):
+                    raise AgentError(
+                        "JOB_ALREADY_ACTIVE",
+                        "A print job is already queued or printing.",
+                        409,
+                    )
+
+        metadata = self._image_store.get_metadata(image_id)
+        image_path = self._image_store.get_local_path(image_id)
+        paper_name = self._validate_settings(settings)
+        job_id = uuid.uuid4().hex
+        job = PrintJob(job_id, PrintJobStatus.QUEUED, 0, True)
+        cancelled = threading.Event()
+        ready = threading.Event()
+
+        with self._lock:
+            if self._active_job_id is not None:
+                active = self._jobs[self._active_job_id]
+                if active.status in (PrintJobStatus.QUEUED, PrintJobStatus.PRINTING):
+                    raise AgentError(
+                        "JOB_ALREADY_ACTIVE",
+                        "A print job is already queued or printing.",
+                        409,
+                    )
+            self._jobs[job_id] = job
+            self._cancel_events[job_id] = cancelled
+            self._job_details[job_id] = (metadata.file_name, settings, paper_name)
+            self._active_job_id = job_id
+            worker = threading.Thread(
+                target=self._run_job,
+                args=(job_id, image_path, settings, cancelled, ready),
+                name="photomaster-print-job",
+                daemon=True,
+            )
+            worker.start()
+            queued_snapshot = replace(job)
+            ready.set()
+            return queued_snapshot
+
+    def get(self, job_id: str) -> PrintJob:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise AgentError("JOB_NOT_FOUND", "Print job was not found.", 404)
+            return replace(job)
+
+    def cancel(self, job_id: str) -> PrintJob:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                raise AgentError("JOB_NOT_FOUND", "Print job was not found.", 404)
+            if (
+                job.status in (PrintJobStatus.QUEUED, PrintJobStatus.PRINTING)
+                and job.can_cancel
+            ):
+                self._cancel_events[job_id].set()
+            return replace(job)
+
+    def _validate_settings(self, settings: PrintSettings) -> str:
+        try:
+            capabilities = self._printer_service.get_capabilities(settings.printer_name)
+            width = float(settings.width_mm)
+            height = float(settings.height_mm)
+            FitMode(settings.fit_mode)
+            RenderingIntent(settings.rendering_intent)
+            valid_dimensions = math.isfinite(width) and math.isfinite(height) and width > 0 and height > 0
+        except AgentError:
+            raise
+        except (AttributeError, TypeError, ValueError, OverflowError) as error:
+            raise AgentError(
+                "INVALID_PRINT_SETTINGS",
+                "The print settings are invalid.",
+                400,
+            ) from error
+
+        paper = next(
+            (item for item in capabilities.paper_sizes if item.id == settings.paper_size_id),
+            None,
+        )
+        supported = (
+            valid_dimensions
+            and paper is not None
+            and paper.width_mm is not None
+            and paper.height_mm is not None
+            and width == paper.width_mm
+            and height == paper.height_mm
+            and any(item.id == settings.media_type_id for item in capabilities.media_types)
+            and any(item.id == settings.quality_id for item in capabilities.quality_levels)
+            and (not settings.borderless or capabilities.supports_borderless)
+            and settings.color_owner is ColorOwner.DRIVER
+            and ColorOwner.DRIVER in capabilities.color_owners
+        )
+        if not supported:
+            raise AgentError(
+                "UNSUPPORTED_PRINT_SETTINGS",
+                "One or more selected settings are not supported by this printer.",
+                400,
+            )
+        return paper.label
+
+    def _run_job(
+        self,
+        job_id: str,
+        image_path: Path,
+        settings: PrintSettings,
+        cancelled: threading.Event,
+        ready: threading.Event,
+    ) -> None:
+        ready.wait()
+        try:
+            with self._lock:
+                job = self._jobs[job_id]
+                if cancelled.is_set():
+                    terminal_status = PrintJobStatus.CANCELLED
+                else:
+                    job.status = PrintJobStatus.PRINTING
+                    job.can_cancel = True
+                    terminal_status = None
+
+            if terminal_status is None:
+                dpi = self._adapter.get_resolution(settings)
+                if cancelled.is_set():
+                    terminal_status = PrintJobStatus.CANCELLED
+                else:
+                    with Image.open(image_path) as source:
+                        page = preview.compose_print_page(source, settings, dpi)
+                    if cancelled.is_set():
+                        terminal_status = PrintJobStatus.CANCELLED
+                    else:
+                        with self._lock:
+                            if cancelled.is_set():
+                                terminal_status = PrintJobStatus.CANCELLED
+                            else:
+                                self._jobs[job_id].can_cancel = bool(
+                                    getattr(self._adapter, "can_cancel", True)
+                                )
+                                terminal_status = None
+                        if terminal_status is None:
+                            self._adapter.submit(
+                                page,
+                                settings,
+                                lambda value: self._update_progress(job_id, value),
+                                cancelled,
+                            )
+                            terminal_status = (
+                                PrintJobStatus.CANCELLED
+                                if cancelled.is_set()
+                                else PrintJobStatus.COMPLETED
+                            )
+            error_message = None
+        except Exception as error:
+            if cancelled.is_set():
+                terminal_status = PrintJobStatus.CANCELLED
+                error_message = None
+            else:
+                terminal_status = PrintJobStatus.FAILED
+                error_message = (
+                    error.message
+                    if isinstance(error, AgentError)
+                    else "The printer could not complete this job."
+                )
+        self._finish_job(job_id, terminal_status, error_message)
+
+    def _update_progress(self, job_id: str, value: int) -> None:
+        try:
+            progress = float(value)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(progress):
+            return
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is not None and job.status is PrintJobStatus.PRINTING:
+                job.progress_percent = min(99, max(0, progress))
+
+    def _finish_job(
+        self,
+        job_id: str,
+        status: PrintJobStatus,
+        error_message: str | None,
+    ) -> None:
+        with self._lock:
+            job = self._jobs[job_id]
+            if job.status in (
+                PrintJobStatus.COMPLETED,
+                PrintJobStatus.FAILED,
+                PrintJobStatus.CANCELLED,
+            ):
+                return
+            job.can_cancel = False
+            image_file_name, settings, paper_name = self._job_details[job_id]
+
+        try:
+            self._store.add_print_log(
+                PrintLogEntry(
+                    datetime.now().astimezone().isoformat(),
+                    image_file_name,
+                    settings.printer_name,
+                    paper_name,
+                    None,
+                    status,
+                )
+            )
+        except Exception:
+            error_message = (
+                "The job ended, but its local print history could not be saved."
+                if error_message is None
+                else error_message
+            )
+
+        with self._lock:
+            job = self._jobs[job_id]
+            job.status = status
+            job.error_message = error_message
+            job.progress_percent = 100 if status is PrintJobStatus.COMPLETED else job.progress_percent
+            job.can_cancel = False
+            self._active_job_id = None
+            self._cancel_events.pop(job_id, None)
