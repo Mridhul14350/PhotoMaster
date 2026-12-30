@@ -73,7 +73,8 @@ do not perform registry changes or physical printing:
   `/print-studio/` URL.
 - Confirm installed printer names and driver-reported paper, media, and
   quality options; select a local JPEG, PNG, and TIFF for preview.
-- With an operator present, print one test photo and confirm the terminal job
-  result reflects the driver's actual outcome.
+- With an operator present, submit a test photo and request cancellation of a
+  second cancellable job; confirm each terminal status and local log reflect
+  the driver's actual outcome, including whether cancellation was acknowledged.
 - Run `uninstall-protocol` and verify only this package's per-user registration
   was removed.
