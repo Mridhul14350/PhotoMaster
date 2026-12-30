@@ -124,43 +124,82 @@ class GDIPrintAdapter:
         def abort_proc(*_args):
             return not cancelled.is_set()
 
+        def abort_if_cancelled():
+            nonlocal document_started
+            if not cancelled.is_set():
+                return
+            if document_started:
+                aborted = dc.AbortDoc()
+                if aborted <= 0:
+                    raise AgentError(
+                        "PRINT_ABORT_FAILED",
+                        "The printer did not confirm cancellation of this job.",
+                        503,
+                    )
+                document_started = False
+            raise AgentError(
+                "PRINT_CANCELLED",
+                "The printer acknowledged cancellation of this job.",
+                409,
+            )
+
         try:
             hdc = dc.GetHandleOutput()
-            if cancelled.is_set():
-                return
+            offset_x = int(dc.GetDeviceCaps(self._win32con.PHYSICALOFFSETX))
+            offset_y = int(dc.GetDeviceCaps(self._win32con.PHYSICALOFFSETY))
+            if offset_x < 0 or offset_y < 0:
+                raise AgentError(
+                    "PRINTER_SETTINGS_UNAVAILABLE",
+                    "The printer did not report valid physical page offsets.",
+                    503,
+                )
+            abort_if_cancelled()
             if self.can_cancel:
                 self._win32print.SetAbortProc(hdc, abort_proc)
             dc.StartDoc("PhotoMaster print job")
             document_started = True
             progress(10)
-            if cancelled.is_set():
-                dc.AbortDoc()
-                document_started = False
-                return
+            abort_if_cancelled()
             dc.StartPage()
             progress(50)
-            if cancelled.is_set():
-                dc.AbortDoc()
-                document_started = False
-                return
+            abort_if_cancelled()
             dib = self._imagewin.Dib(page)
-            dib.draw(hdc, (0, 0, page.width, page.height))
-            if cancelled.is_set():
-                dc.AbortDoc()
-                document_started = False
-                return
+            # Printer DC coordinates start at the printable origin, not physical page origin.
+            dib.draw(
+                hdc,
+                (
+                    -offset_x,
+                    -offset_y,
+                    page.width - offset_x,
+                    page.height - offset_y,
+                ),
+            )
+            abort_if_cancelled()
             dc.EndPage()
+            abort_if_cancelled()
+            progress(95)
             dc.EndDoc()
             document_started = False
-            progress(95)
         except Exception as error:
+            if isinstance(error, AgentError) and error.code in (
+                "PRINT_CANCELLED",
+                "PRINT_ABORT_FAILED",
+            ):
+                raise
+            abort_succeeded = False
             if document_started:
                 try:
-                    dc.AbortDoc()
+                    abort_succeeded = dc.AbortDoc() > 0
                 except Exception:
                     pass
-            if cancelled.is_set():
-                return
+                if abort_succeeded:
+                    document_started = False
+            if cancelled.is_set() and (abort_succeeded or not document_started):
+                raise AgentError(
+                    "PRINT_CANCELLED",
+                    "The printer acknowledged cancellation of this job.",
+                    409,
+                ) from error
             raise AgentError(
                 "PRINT_SUBMISSION_FAILED",
                 "The selected printer could not complete the print job.",

@@ -59,17 +59,28 @@ CAPABILITIES = PrinterCapabilities(
     False,
     [ColorOwner.DRIVER],
 )
+GDI_CAPABILITIES = PrinterCapabilities(
+    [PaperSizeOption("119", "Custom photo paper", 25.4, 50.8)],
+    [PrintOption("1", "Photo Paper")],
+    [PrintOption("resolution:300x600", "300 × 600 dpi")],
+    False,
+    [ColorOwner.DRIVER],
+)
 
 
 class FakePrinterService:
+    def __init__(self, capabilities=CAPABILITIES):
+        self.capabilities = capabilities
+
     def get_capabilities(self, printer_name):
-        return CAPABILITIES
+        return self.capabilities
 
 
 class FakeGdiContext:
     def __init__(self):
         self.calls = []
         self.started_page = None
+        self.ended_document = None
 
     def StartDoc(self, name):
         self.calls.append(("start_doc", name))
@@ -84,15 +95,18 @@ class FakeGdiContext:
 
     def EndDoc(self):
         self.calls.append(("end_doc",))
+        if self.ended_document is not None:
+            self.ended_document()
 
     def AbortDoc(self):
         self.calls.append(("abort_doc",))
+        return 1
 
     def DeleteDC(self):
         self.calls.append(("delete_dc",))
 
     def GetDeviceCaps(self, capability):
-        return {10: 300, 11: 600}[capability]
+        return {10: 300, 11: 600, 12: 11, 13: 17}[capability]
 
     def GetHandleOutput(self):
         return 17
@@ -164,6 +178,8 @@ def _gdi_adapter():
     con = SimpleNamespace(
         LOGPIXELSX=10,
         LOGPIXELSY=11,
+        PHYSICALOFFSETX=12,
+        PHYSICALOFFSETY=13,
         DMORIENT_LANDSCAPE=2,
         DMORIENT_PORTRAIT=1,
         DM_PAPERSIZE=1,
@@ -186,30 +202,20 @@ class GdiComposerIntegrationTests(unittest.TestCase):
             image_store = ImageStore()
             image_id = image_store.open_image(photo).id
             state_store = StateStore(root / "state.sqlite3")
-
-            class CapturingAdapter:
-                can_cancel = True
-
-                def __init__(self):
-                    self.page = None
-                    self.dpi = (100, 200)
-
-                def get_resolution(self, settings):
-                    return self.dpi
-
-                def submit(self, page, settings, progress, cancelled):
-                    self.page = page
-                    progress(100)
-
-            adapter = CapturingAdapter()
-            service = JobService(image_store, FakePrinterService(), adapter, state_store)
+            adapter, _, _, _, imagewin, _ = _gdi_adapter()
+            service = JobService(
+                image_store,
+                FakePrinterService(GDI_CAPABILITIES),
+                adapter,
+                state_store,
+            )
             original_composer = compose_print_page
             with patch(
                 "photomaster_print.imaging.preview.compose_print_page",
                 wraps=original_composer,
             ) as composer:
                 # JobService must call the one shared physical-layout function.
-                queued = service.create(image_id, SETTINGS)
+                queued = service.create(image_id, GDI_SETTINGS)
                 deadline = time.monotonic() + 3
                 while service.get(queued.id).status not in (
                     PrintJobStatus.COMPLETED,
@@ -220,9 +226,13 @@ class GdiComposerIntegrationTests(unittest.TestCase):
             job = service.get(queued.id)
             self.assertEqual(job.status, PrintJobStatus.COMPLETED)
             composer.assert_called_once()
-            self.assertEqual(composer.call_args.args[1], SETTINGS)
-            self.assertEqual(composer.call_args.args[2], (100, 200))
-            self.assertEqual(adapter.page.size, (100, 400))
+            self.assertEqual(composer.call_args.args[1], GDI_SETTINGS)
+            self.assertEqual(composer.call_args.args[2], (300, 600))
+            self.assertEqual(len(imagewin.drawn), 1)
+            submitted_page, hdc, target = imagewin.drawn[0]
+            self.assertEqual(submitted_page.size, (300, 1200))
+            self.assertEqual(hdc, 17)
+            self.assertEqual(target, (-11, -17, 289, 1183))
 
 
 class GDIPrintAdapterTests(unittest.TestCase):
@@ -287,7 +297,7 @@ class GDIPrintAdapterTests(unittest.TestCase):
             [call[0] for call in ui.context.calls],
             ["start_doc", "start_page", "end_page", "end_doc", "delete_dc"],
         )
-        self.assertEqual(imagewin.drawn, [(page, 17, (0, 0, 20, 40))])
+        self.assertEqual(imagewin.drawn, [(page, 17, (-11, -17, 9, 23))])
         self.assertEqual(progress, [10, 50, 95])
 
     def test_cancellation_after_page_start_aborts_without_drawing(self):
@@ -296,12 +306,35 @@ class GDIPrintAdapterTests(unittest.TestCase):
         cancelled = threading.Event()
         ui.context.started_page = cancelled.set
 
-        adapter.submit(Image.new("RGB", (20, 40)), GDI_SETTINGS, lambda _: None, cancelled)
+        with self.assertRaises(AgentError) as raised:
+            adapter.submit(
+                Image.new("RGB", (20, 40)),
+                GDI_SETTINGS,
+                lambda _: None,
+                cancelled,
+            )
 
+        self.assertEqual(raised.exception.code, "PRINT_CANCELLED")
         self.assertIn(("abort_doc",), ui.context.calls)
         self.assertFalse(imagewin.drawn)
         self.assertNotIn(("end_doc",), ui.context.calls)
 
+    def test_cancel_signal_after_successful_enddoc_does_not_abort_completed_job(self):
+        adapter, _, ui, _, _, _ = _gdi_adapter()
+        adapter.get_resolution(GDI_SETTINGS)
+        cancelled = threading.Event()
+        ui.context.ended_document = cancelled.set
+
+        adapter.submit(
+            Image.new("RGB", (20, 40)),
+            GDI_SETTINGS,
+            lambda _: None,
+            cancelled,
+        )
+
+        self.assertTrue(cancelled.is_set())
+        self.assertIn(("end_doc",), ui.context.calls)
+        self.assertNotIn(("abort_doc",), ui.context.calls)
     def test_borderless_is_not_silently_ignored(self):
         adapter, _, _, _, _, _ = _gdi_adapter()
         borderless = PrintSettings(

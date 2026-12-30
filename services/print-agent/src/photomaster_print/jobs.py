@@ -45,9 +45,17 @@ class JobService:
         self._cancel_events: dict[str, threading.Event] = {}
         self._job_details: dict[str, tuple[str, PrintSettings, str]] = {}
         self._active_job_id: str | None = None
+        self._worker: threading.Thread | None = None
+        self._shutting_down = False
 
     def create(self, image_id: str, settings: PrintSettings) -> PrintJob:
         with self._lock:
+            if self._shutting_down:
+                raise AgentError(
+                    "JOB_SERVICE_SHUTTING_DOWN",
+                    "The print service is shutting down and cannot accept new jobs.",
+                    503,
+                )
             if self._active_job_id is not None:
                 active = self._jobs[self._active_job_id]
                 if active.status in (PrintJobStatus.QUEUED, PrintJobStatus.PRINTING):
@@ -66,6 +74,12 @@ class JobService:
         ready = threading.Event()
 
         with self._lock:
+            if self._shutting_down:
+                raise AgentError(
+                    "JOB_SERVICE_SHUTTING_DOWN",
+                    "The print service is shutting down and cannot accept new jobs.",
+                    503,
+                )
             if self._active_job_id is not None:
                 active = self._jobs[self._active_job_id]
                 if active.status in (PrintJobStatus.QUEUED, PrintJobStatus.PRINTING):
@@ -82,12 +96,26 @@ class JobService:
                 target=self._run_job,
                 args=(job_id, image_path, settings, cancelled, ready),
                 name="photomaster-print-job",
-                daemon=True,
+                daemon=False,
             )
+            self._worker = worker
             worker.start()
             queued_snapshot = replace(job)
             ready.set()
             return queued_snapshot
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._shutting_down = True
+            worker = self._worker
+            job_id = self._active_job_id
+            if (
+                job_id is not None
+                and self._jobs[job_id].can_cancel
+            ):
+                self._cancel_events[job_id].set()
+        if worker is not None and worker is not threading.current_thread():
+            worker.join()
 
     def get(self, job_id: str) -> PrintJob:
         with self._lock:
@@ -134,8 +162,10 @@ class JobService:
             and paper is not None
             and paper.width_mm is not None
             and paper.height_mm is not None
-            and width == paper.width_mm
-            and height == paper.height_mm
+            and (
+                (width == paper.width_mm and height == paper.height_mm)
+                or (width == paper.height_mm and height == paper.width_mm)
+            )
             and any(item.id == settings.media_type_id for item in capabilities.media_types)
             and any(item.id == settings.quality_id for item in capabilities.quality_levels)
             and (not settings.borderless or capabilities.supports_borderless)
@@ -159,6 +189,7 @@ class JobService:
         ready: threading.Event,
     ) -> None:
         ready.wait()
+        submission_started = False
         try:
             with self._lock:
                 job = self._jobs[job_id]
@@ -186,6 +217,7 @@ class JobService:
                                 self._jobs[job_id].can_cancel = bool(
                                     getattr(self._adapter, "can_cancel", True)
                                 )
+                                submission_started = True
                                 terminal_status = None
                         if terminal_status is None:
                             self._adapter.submit(
@@ -194,14 +226,15 @@ class JobService:
                                 lambda value: self._update_progress(job_id, value),
                                 cancelled,
                             )
-                            terminal_status = (
-                                PrintJobStatus.CANCELLED
-                                if cancelled.is_set()
-                                else PrintJobStatus.COMPLETED
-                            )
+                            with self._lock:
+                                self._jobs[job_id].can_cancel = False
+                            terminal_status = PrintJobStatus.COMPLETED
             error_message = None
         except Exception as error:
-            if cancelled.is_set():
+            if isinstance(error, AgentError) and error.code == "PRINT_CANCELLED":
+                terminal_status = PrintJobStatus.CANCELLED
+                error_message = None
+            elif cancelled.is_set() and not submission_started:
                 terminal_status = PrintJobStatus.CANCELLED
                 error_message = None
             else:

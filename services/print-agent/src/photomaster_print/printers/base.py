@@ -75,8 +75,16 @@ class PrinterService:
             paper is not None
             and paper.width_mm is not None
             and paper.height_mm is not None
-            and settings.width_mm == paper.width_mm
-            and settings.height_mm == paper.height_mm
+            and (
+                (
+                    settings.width_mm == paper.width_mm
+                    and settings.height_mm == paper.height_mm
+                )
+                or (
+                    settings.width_mm == paper.height_mm
+                    and settings.height_mm == paper.width_mm
+                )
+            )
             and any(option.id == settings.media_type_id for option in capabilities.media_types)
             and any(option.id == settings.quality_id for option in capabilities.quality_levels)
             and (not settings.borderless or capabilities.supports_borderless)

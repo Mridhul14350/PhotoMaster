@@ -113,6 +113,14 @@ class PrinterServiceTests(unittest.TestCase):
         self.assertEqual(self.adapter.applied, [("Photo Printer", SETTINGS)])
         self.assertEqual(self.store.get_settings("Photo Printer"), SETTINGS)
 
+    def test_accepts_exact_landscape_dimensions_swapped_from_driver_portrait_paper(self):
+        landscape = replace(SETTINGS, width_mm=152.4, height_mm=101.6)
+
+        self.service.save_settings("Photo Printer", landscape)
+
+        self.assertEqual(self.adapter.applied, [("Photo Printer", landscape)])
+        self.assertEqual(self.store.get_settings("Photo Printer"), landscape)
+
 
 class WindowsPrinterEnvironmentTests(unittest.TestCase):
     @unittest.skipUnless(

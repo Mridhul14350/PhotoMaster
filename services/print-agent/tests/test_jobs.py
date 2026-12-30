@@ -65,6 +65,10 @@ class FakePrintAdapter:
         self.submit_entered = threading.Event()
         self.submission_release = threading.Event()
         self.exception_release = threading.Event()
+        self.abort_acknowledged = threading.Event()
+        self.cancel_observed = threading.Event()
+        self.cancel_event = None
+        self.acknowledge_cancellation = False
         self.raise_on_submit = None
         self.submitted = []
 
@@ -75,13 +79,23 @@ class FakePrintAdapter:
         return self.resolution
 
     def submit(self, page, settings, progress, cancelled):
+        self.cancel_event = cancelled
         self.submitted.append((page, settings))
         self.submit_entered.set()
         progress(37)
+        if self.acknowledge_cancellation:
+            cancelled.wait()
+            self.cancel_observed.set()
+            self.abort_acknowledged.wait()
+            raise AgentError(
+                "PRINT_CANCELLED",
+                "The printer acknowledged cancellation.",
+                409,
+            )
         if self.raise_on_submit is not None:
             self.exception_release.wait()
             raise self.raise_on_submit
-        self.submission_release.wait(2)
+        self.submission_release.wait()
 
 
 class JobServiceTests(unittest.TestCase):
@@ -115,6 +129,17 @@ class JobServiceTests(unittest.TestCase):
             time.sleep(0.005)
         self.fail(f"job did not reach {status.value}")
 
+    def wait_for_terminal_cleanup(self, job_id):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if self.service.get(job_id).status in (
+                PrintJobStatus.COMPLETED,
+                PrintJobStatus.FAILED,
+                PrintJobStatus.CANCELLED,
+            ):
+                return
+            time.sleep(0.005)
+
     def test_valid_job_returns_queued_then_reports_progress_and_completion(self):
         self.adapter.submission_release.clear()
 
@@ -145,6 +170,16 @@ class JobServiceTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "UNSUPPORTED_PRINT_SETTINGS")
         self.assertEqual(self.adapter.submitted, [])
         self.assertFalse(self.adapter.resolution_entered.is_set())
+
+    def test_landscape_job_accepts_swapped_supported_paper_dimensions(self):
+        landscape = replace(SETTINGS, width_mm=152.4, height_mm=101.6)
+
+        queued = self.service.create(self.image_id, landscape)
+        self.assertTrue(self.adapter.submit_entered.wait(2))
+        completed = self.wait_for_status(queued.id, PrintJobStatus.COMPLETED)
+
+        self.assertEqual(completed.status, PrintJobStatus.COMPLETED)
+        self.assertEqual(self.adapter.submitted[0][0].size, (1524, 1016))
 
     def test_invalid_fit_mode_never_reaches_the_print_adapter(self):
         invalid = replace(SETTINGS, fit_mode="sideways")
@@ -224,17 +259,41 @@ class JobServiceTests(unittest.TestCase):
         return self.adapter.resolution
 
     def test_cancel_during_submission_wins_over_adapter_exception_race(self):
-        self.adapter.raise_on_submit = RuntimeError("driver stopped")
+        self.adapter.acknowledge_cancellation = True
+
+        queued = self.service.create(self.image_id, SETTINGS)
+        self.assertTrue(self.adapter.submit_entered.wait(2))
+        self.service.cancel(queued.id)
+        self.adapter.abort_acknowledged.set()
+        cancelled = self.wait_for_status(queued.id, PrintJobStatus.CANCELLED)
+
+        self.assertEqual(cancelled.status, PrintJobStatus.CANCELLED)
+        self.assertEqual(StateStore(self.database).list_print_logs()[0].job_status, PrintJobStatus.CANCELLED)
+
+    def test_cancel_after_successful_submission_cannot_rewrite_completed_state(self):
         self.adapter.submission_release.clear()
 
         queued = self.service.create(self.image_id, SETTINGS)
         self.assertTrue(self.adapter.submit_entered.wait(2))
         self.service.cancel(queued.id)
-        self.adapter.exception_release.set()
-        cancelled = self.wait_for_status(queued.id, PrintJobStatus.CANCELLED)
+        self.adapter.submission_release.set()
+        completed = self.wait_for_status(queued.id, PrintJobStatus.COMPLETED)
 
-        self.assertEqual(cancelled.status, PrintJobStatus.CANCELLED)
-        self.assertEqual(StateStore(self.database).list_print_logs()[0].job_status, PrintJobStatus.CANCELLED)
+        self.assertEqual(completed.status, PrintJobStatus.COMPLETED)
+        self.assertEqual(StateStore(self.database).list_print_logs()[0].job_status, PrintJobStatus.COMPLETED)
+
+    def test_driver_exception_after_cancel_request_is_not_treated_as_acknowledged_abort(self):
+        self.adapter.raise_on_submit = RuntimeError("driver failed before abort")
+        self.adapter.exception_release.clear()
+
+        queued = self.service.create(self.image_id, SETTINGS)
+        self.assertTrue(self.adapter.submit_entered.wait(2))
+        self.service.cancel(queued.id)
+        self.adapter.exception_release.set()
+        failed = self.wait_for_status(queued.id, PrintJobStatus.FAILED)
+
+        self.assertTrue(failed.error_message)
+        self.assertEqual(StateStore(self.database).list_print_logs()[0].job_status, PrintJobStatus.FAILED)
 
     def test_only_one_queued_or_printing_job_is_allowed(self):
         self.adapter.submission_release.clear()
@@ -269,6 +328,54 @@ class JobServiceTests(unittest.TestCase):
         self.assertEqual(self.service.get(queued.id).status, PrintJobStatus.PRINTING)
         log_release.set()
         self.assertEqual(self.wait_for_status(queued.id, PrintJobStatus.COMPLETED).status, PrintJobStatus.COMPLETED)
+
+    def test_shutdown_cancels_active_job_waits_for_log_and_rejects_new_jobs(self):
+        self.adapter.acknowledge_cancellation = True
+        log_started = threading.Event()
+        log_release = threading.Event()
+        add_log = self.store.add_print_log
+
+        def block_terminal_log(entry):
+            log_started.set()
+            log_release.wait()
+            add_log(entry)
+
+        self.store.add_print_log = block_terminal_log
+        queued = self.service.create(self.image_id, SETTINGS)
+        self.assertTrue(self.adapter.submit_entered.wait(2))
+        shutdown_done = threading.Event()
+        shutdown_errors = []
+
+        def run_shutdown():
+            try:
+                self.service.shutdown()
+            except Exception as error:
+                shutdown_errors.append(error)
+            finally:
+                shutdown_done.set()
+
+        shutdown_thread = threading.Thread(target=run_shutdown)
+        shutdown_thread.start()
+        try:
+            self.assertTrue(self.adapter.cancel_observed.wait(2))
+            self.adapter.abort_acknowledged.set()
+            self.assertTrue(log_started.wait(2))
+            self.assertFalse(shutdown_done.is_set())
+            log_release.set()
+            self.assertTrue(shutdown_done.wait(2))
+            self.assertFalse(shutdown_errors)
+            self.assertEqual(self.service.get(queued.id).status, PrintJobStatus.CANCELLED)
+            self.assertEqual(StateStore(self.database).list_print_logs()[0].job_status, PrintJobStatus.CANCELLED)
+            with self.assertRaises(AgentError) as raised:
+                self.service.create(self.image_id, SETTINGS)
+            self.assertEqual(raised.exception.code, "JOB_SERVICE_SHUTTING_DOWN")
+        finally:
+            self.adapter.abort_acknowledged.set()
+            if self.adapter.cancel_event is not None:
+                self.adapter.cancel_event.set()
+            log_release.set()
+            shutdown_thread.join(2)
+            self.wait_for_terminal_cleanup(queued.id)
 
 
 if __name__ == "__main__":
