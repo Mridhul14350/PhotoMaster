@@ -234,6 +234,89 @@ class GdiComposerIntegrationTests(unittest.TestCase):
             self.assertEqual(hdc, 17)
             self.assertEqual(target, (-11, -17, 289, 1183))
 
+    def test_cancellation_after_resolution_closes_prepared_dc(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            photo = root / "photo.png"
+            Image.new("RGB", (20, 30), "blue").save(photo)
+            image_store = ImageStore()
+            image_id = image_store.open_image(photo).id
+            adapter, _, ui, _, _, _ = _gdi_adapter()
+            service = JobService(
+                image_store,
+                FakePrinterService(GDI_CAPABILITIES),
+                adapter,
+                StateStore(root / "state.sqlite3"),
+            )
+            compose_started = threading.Event()
+            release_composition = threading.Event()
+
+            def blocked_composition(source, settings, dpi):
+                compose_started.set()
+                release_composition.wait(2)
+                return Image.new("RGB", (20, 30), "blue")
+
+            with patch(
+                "photomaster_print.imaging.preview.compose_print_page",
+                side_effect=blocked_composition,
+            ):
+                queued = service.create(image_id, GDI_SETTINGS)
+                self.assertTrue(compose_started.wait(2))
+                service.cancel(queued.id)
+                release_composition.set()
+                service.shutdown()
+
+            self.assertEqual(service.get(queued.id).status, PrintJobStatus.CANCELLED)
+            self.assertEqual(ui.context.calls.count(("delete_dc",)), 1)
+            self.assertNotIn(("start_doc", "PhotoMaster print job"), ui.context.calls)
+
+    def test_composition_failure_closes_prepared_dc(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            photo = root / "photo.png"
+            Image.new("RGB", (20, 30), "blue").save(photo)
+            image_store = ImageStore()
+            image_id = image_store.open_image(photo).id
+            adapter, _, ui, _, _, _ = _gdi_adapter()
+            service = JobService(
+                image_store,
+                FakePrinterService(GDI_CAPABILITIES),
+                adapter,
+                StateStore(root / "state.sqlite3"),
+            )
+
+            with patch(
+                "photomaster_print.imaging.preview.compose_print_page",
+                side_effect=ValueError("composition failed"),
+            ):
+                queued = service.create(image_id, GDI_SETTINGS)
+                deadline = time.monotonic() + 2
+                while (
+                    service.get(queued.id).status
+                    not in (PrintJobStatus.FAILED, PrintJobStatus.COMPLETED)
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.005)
+                self.assertEqual(service.get(queued.id).status, PrintJobStatus.FAILED)
+                service.shutdown()
+
+            self.assertEqual(ui.context.calls.count(("delete_dc",)), 1)
+
+    def test_shutdown_closes_any_prepared_dc_after_draining_jobs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            adapter, _, ui, _, _, _ = _gdi_adapter()
+            adapter.get_resolution(GDI_SETTINGS)
+            service = JobService(
+                ImageStore(),
+                FakePrinterService(GDI_CAPABILITIES),
+                adapter,
+                StateStore(Path(directory) / "state.sqlite3"),
+            )
+
+            service.shutdown()
+
+            self.assertEqual(ui.context.calls.count(("delete_dc",)), 1)
+
 
 class GDIPrintAdapterTests(unittest.TestCase):
     def test_reports_cancellation_unavailable_when_gdi_abort_callback_is_missing(self):

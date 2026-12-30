@@ -46,6 +46,7 @@ CAPABILITIES = PrinterCapabilities(
 class FakePrinterAdapter(PrinterAdapter):
     def __init__(self):
         self.applied = []
+        self.capabilities = CAPABILITIES
 
     def list_printers(self):
         return [PrinterSummary("Photo Printer", True)]
@@ -53,7 +54,7 @@ class FakePrinterAdapter(PrinterAdapter):
     def get_capabilities(self, printer_name):
         if printer_name != "Photo Printer":
             raise AgentError("PRINTER_NOT_FOUND", "Printer was not found.", 404)
-        return CAPABILITIES
+        return self.capabilities
 
     def get_settings(self, printer_name):
         if printer_name != "Photo Printer":
@@ -106,6 +107,27 @@ class PrinterServiceTests(unittest.TestCase):
                     self.service.save_settings(invalid.printer_name, invalid)
                 self.assertEqual(self.adapter.applied, [])
                 self.assertIsNone(self.store.get_settings("Photo Printer"))
+
+    def test_driver_borderless_claim_is_not_exposed_or_saved_as_agent_support(self):
+        self.adapter.capabilities = replace(CAPABILITIES, supports_borderless=True)
+        borderless = replace(SETTINGS, borderless=True)
+
+        capabilities = self.service.get_capabilities("Photo Printer")
+
+        self.assertFalse(capabilities.supports_borderless)
+        with self.assertRaises(AgentError) as raised:
+            self.service.save_settings("Photo Printer", borderless)
+
+        self.assertEqual(raised.exception.code, "UNSUPPORTED_PRINT_SETTINGS")
+        self.assertEqual(self.adapter.applied, [])
+        self.assertIsNone(self.store.get_settings("Photo Printer"))
+
+    def test_existing_borderless_setting_is_not_returned_as_usable(self):
+        self.store.save_settings("Photo Printer", replace(SETTINGS, borderless=True))
+
+        settings = self.service.get_settings("Photo Printer")
+
+        self.assertFalse(settings.borderless)
 
     def test_applies_then_persists_valid_settings(self):
         self.service.save_settings("Photo Printer", SETTINGS)

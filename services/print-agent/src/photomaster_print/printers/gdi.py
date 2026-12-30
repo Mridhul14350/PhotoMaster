@@ -211,6 +211,10 @@ class GDIPrintAdapter:
             except Exception:
                 pass
 
+    def close(self) -> None:
+        """Release a prepared device context when a job exits before submission."""
+        self._close_dc()
+
     def _configured_devmode(self, settings: PrintSettings):
         if settings.borderless:
             raise AgentError(

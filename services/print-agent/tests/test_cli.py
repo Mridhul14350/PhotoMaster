@@ -10,12 +10,12 @@ from fastapi.testclient import TestClient
 from photomaster_print.application import AgentApplication
 from photomaster_print.cli import (
     CliDependencies,
-    _CloseableHandoffStore,
     _shutdown_agent_services,
     main,
 )
 from photomaster_print.errors import AgentError
 from photomaster_print.protocol import RETURN_URL
+from photomaster_print.security import HandoffStore
 
 
 ORIGIN = "https://photomaster.example"
@@ -35,7 +35,7 @@ class FakeJobs:
         self.events.append("jobs-shutdown")
 
 
-class CountingHandoffs(_CloseableHandoffStore):
+class CountingHandoffs(HandoffStore):
     def __init__(self, events):
         super().__init__()
         self.events = events

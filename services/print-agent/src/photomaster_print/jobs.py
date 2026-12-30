@@ -117,6 +117,7 @@ class JobService:
                 self._cancel_events[job_id].set()
         if worker is not None and worker is not threading.current_thread():
             worker.join()
+        self._close_adapter()
         with self._lock:
             if self._log_persistence_failures:
                 raise AgentError(
@@ -143,6 +144,14 @@ class JobService:
             ):
                 self._cancel_events[job_id].set()
             return replace(job)
+
+    def _close_adapter(self) -> None:
+        close_adapter = getattr(self._adapter, "close", None)
+        if callable(close_adapter):
+            try:
+                close_adapter()
+            except Exception:
+                pass
 
     def _validate_settings(self, settings: PrintSettings) -> str:
         try:
@@ -176,7 +185,7 @@ class JobService:
             )
             and any(item.id == settings.media_type_id for item in capabilities.media_types)
             and any(item.id == settings.quality_id for item in capabilities.quality_levels)
-            and (not settings.borderless or capabilities.supports_borderless)
+            and not settings.borderless
             and settings.color_owner is ColorOwner.DRIVER
             and ColorOwner.DRIVER in capabilities.color_owners
         )
@@ -252,6 +261,8 @@ class JobService:
                     if isinstance(error, AgentError)
                     else "The printer could not complete this job."
                 )
+        finally:
+            self._close_adapter()
         self._finish_job(job_id, terminal_status, error_message)
 
     def _update_progress(self, job_id: str, value: int) -> None:

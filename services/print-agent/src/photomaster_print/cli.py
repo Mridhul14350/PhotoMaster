@@ -26,15 +26,6 @@ _HOST = "127.0.0.1"
 _ALLOWED_ORIGIN = "https://photomaster.example"
 
 
-class _CloseableHandoffStore(HandoffStore):
-    """Keep launch/session secrets unusable once this agent runtime shuts down."""
-
-    def invalidate(self) -> None:
-        with self._lock:
-            self._tickets.clear()
-            self._sessions.clear()
-
-
 @dataclass
 class CliDependencies:
     runtime_factory: Callable | None = None
@@ -46,7 +37,7 @@ class CliDependencies:
     executable: str | None = None
 
 
-def _create_runtime() -> tuple[AgentApplication, _CloseableHandoffStore]:
+def _create_runtime() -> tuple[AgentApplication, HandoffStore]:
     state_store = StateStore()
     images = ImageStore()
     printers = WindowsPrinterAdapter()
@@ -60,7 +51,7 @@ def _create_runtime() -> tuple[AgentApplication, _CloseableHandoffStore]:
         jobs,
         FileDialog(),
     )
-    return application, _CloseableHandoffStore()
+    return application, HandoffStore()
 
 
 def _create_server(application, host, port, jobs, handoffs, started_event):

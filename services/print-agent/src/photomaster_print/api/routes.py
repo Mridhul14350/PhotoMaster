@@ -7,6 +7,7 @@ from typing import Any
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from ..application import AgentApplication
 from ..errors import AgentError
@@ -111,7 +112,8 @@ def create_router(application: AgentApplication, handoffs: HandoffStore) -> APIR
         payload = _object(await _json_body(request), "The handoff request is invalid.")
         if set(payload) != {"handoff"} or not isinstance(payload["handoff"], str):
             raise AgentError("INVALID_REQUEST_BODY", "The handoff request is invalid.", 400)
-        response = handoffs.exchange(
+        response = await run_in_threadpool(
+            handoffs.exchange,
             payload["handoff"],
             request.headers.get("origin", ""),
             time.time(),
@@ -124,15 +126,16 @@ def create_router(application: AgentApplication, handoffs: HandoffStore) -> APIR
 
     @router.post("/api/dialogs/open-image")
     async def open_image() -> Response:
-        path = application.file_dialog.open_image()
+        path = await run_in_threadpool(application.file_dialog.open_image)
         if path is None:
             return Response(status_code=204)
-        metadata = application.images.open_image(path)
+        metadata = await run_in_threadpool(application.images.open_image, path)
         return JSONResponse({"id": metadata.id})
 
     @router.get("/api/images/{image_id:path}")
     async def image_metadata(image_id: str) -> dict[str, Any]:
-        return application.images.get_metadata(image_id).to_dict()
+        metadata = await run_in_threadpool(application.images.get_metadata, image_id)
+        return metadata.to_dict()
 
     @router.post("/api/images/{image_id:path}/preview")
     async def preview(image_id: str, request: Request) -> dict[str, Any]:
@@ -140,24 +143,43 @@ def create_router(application: AgentApplication, handoffs: HandoffStore) -> APIR
         if set(payload) != {"settings", "softProof"} or not isinstance(payload["softProof"], bool):
             raise AgentError("INVALID_PREVIEW_REQUEST", "The preview request is invalid.", 400)
         settings = _parse_settings(payload["settings"])
-        return application.previews.render(image_id, settings, payload["softProof"]).to_dict()
+        result = await run_in_threadpool(
+            application.previews.render,
+            image_id,
+            settings,
+            payload["softProof"],
+        )
+        return result.to_dict()
 
     @router.get("/api/printers")
     async def list_printers() -> list[dict[str, Any]]:
-        return [printer.to_dict() for printer in application.printers.list_printers()]
+        printers = await run_in_threadpool(application.printers.list_printers)
+        return [printer.to_dict() for printer in printers]
 
     @router.get("/api/printers/{printer_name:path}/capabilities")
     async def printer_capabilities(printer_name: str) -> dict[str, Any]:
-        return application.printers.get_capabilities(printer_name).to_dict()
+        capabilities = await run_in_threadpool(
+            application.printers.get_capabilities,
+            printer_name,
+        )
+        return capabilities.to_dict()
 
     @router.get("/api/printers/{printer_name:path}/settings")
     async def get_printer_settings(printer_name: str) -> dict[str, Any]:
-        return application.printers.get_settings(printer_name).to_dict()
+        settings = await run_in_threadpool(
+            application.printers.get_settings,
+            printer_name,
+        )
+        return settings.to_dict()
 
     @router.put("/api/printers/{printer_name:path}/settings")
     async def save_printer_settings(printer_name: str, request: Request) -> Response:
         settings = _parse_settings(await _json_body(request))
-        application.printers.save_settings(printer_name, settings)
+        await run_in_threadpool(
+            application.printers.save_settings,
+            printer_name,
+            settings,
+        )
         return Response(status_code=204)
 
     @router.get("/api/profiles")
@@ -181,16 +203,22 @@ def create_router(application: AgentApplication, handoffs: HandoffStore) -> APIR
             or not payload["imageId"]
         ):
             raise AgentError("INVALID_PRINT_JOB_REQUEST", "The print-job request is invalid.", 400)
-        job = application.jobs.create(payload["imageId"], _parse_settings(payload["settings"]))
+        job = await run_in_threadpool(
+            application.jobs.create,
+            payload["imageId"],
+            _parse_settings(payload["settings"]),
+        )
         return job.to_dict()
 
     @router.post("/api/print/jobs/{job_id:path}/cancel")
     async def cancel_job(job_id: str) -> dict[str, Any]:
-        return application.jobs.cancel(job_id).to_dict()
+        job = await run_in_threadpool(application.jobs.cancel, job_id)
+        return job.to_dict()
 
     @router.get("/api/print/jobs/{job_id:path}")
     async def get_job(job_id: str) -> dict[str, Any]:
-        return application.jobs.get(job_id).to_dict()
+        job = await run_in_threadpool(application.jobs.get, job_id)
+        return job.to_dict()
 
     @router.get("/api/presets")
     async def list_presets() -> list[Any]:
@@ -206,6 +234,7 @@ def create_router(application: AgentApplication, handoffs: HandoffStore) -> APIR
 
     @router.get("/api/logs/prints")
     async def print_logs() -> list[dict[str, Any]]:
-        return [entry.to_dict() for entry in application.state_store.list_print_logs()]
+        entries = await run_in_threadpool(application.state_store.list_print_logs)
+        return [entry.to_dict() for entry in entries]
 
     return router

@@ -128,6 +128,20 @@ class HandoffStoreTests(unittest.TestCase):
         self.assertFalse(store.validate_session(response.session_token, now=1900))
         self.assertEqual(len(store._sessions), 0)
 
+    def test_invalidate_makes_outstanding_tickets_and_sessions_unusable(self):
+        store = HandoffStore()
+        ticket = store.create(now=100)
+        response = store.exchange(ticket, ORIGIN, now=101)
+
+        store.invalidate()
+
+        self.assertFalse(store.validate_session(response.session_token, now=102))
+        self.assert_agent_error(
+            "HANDOFF_INVALID",
+            401,
+            lambda: store.exchange(ticket, ORIGIN, now=102),
+        )
+
     def test_session_capacity_returns_busy_without_consuming_ticket_or_evicting_live_sessions(self):
         store = HandoffStore()
         responses = []

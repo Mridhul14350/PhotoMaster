@@ -1,6 +1,7 @@
 """Printer adapter contract and capability-validated settings service."""
 
 from abc import ABC, abstractmethod
+from dataclasses import replace
 
 from ..errors import AgentError
 from ..models import (
@@ -40,13 +41,13 @@ class PrinterService:
 
     def get_capabilities(self, printer_name: str) -> PrinterCapabilities:
         self._require_printer(printer_name)
-        return self.adapter.get_capabilities(printer_name)
+        return self._agent_capabilities(printer_name)
 
     def get_settings(self, printer_name: str | None = None) -> PrintSettings:
         selected_name = self._resolve_printer_name(printer_name)
         saved = self.store.get_settings(selected_name)
         if saved is not None:
-            return saved
+            return replace(saved, borderless=False)
 
         settings = self.adapter.get_settings(selected_name)
         if settings.printer_name != selected_name or settings.color_owner is not ColorOwner.DRIVER:
@@ -55,7 +56,7 @@ class PrinterService:
                 "Driver-managed settings are unavailable for this printer.",
                 503,
             )
-        return settings
+        return replace(settings, borderless=False)
 
     def save_settings(self, printer_name: str, settings: PrintSettings) -> None:
         self._require_printer(printer_name)
@@ -66,7 +67,7 @@ class PrinterService:
                 400,
             )
 
-        capabilities = self.adapter.get_capabilities(printer_name)
+        capabilities = self._agent_capabilities(printer_name)
         paper = next(
             (option for option in capabilities.paper_sizes if option.id == settings.paper_size_id),
             None,
@@ -100,6 +101,12 @@ class PrinterService:
 
         self.adapter.apply_settings(printer_name, settings)
         self.store.save_settings(printer_name, settings)
+
+    def _agent_capabilities(self, printer_name: str) -> PrinterCapabilities:
+        return replace(
+            self.adapter.get_capabilities(printer_name),
+            supports_borderless=False,
+        )
 
     def _require_printer(self, printer_name: str) -> None:
         if not any(printer.name == printer_name for printer in self.adapter.list_printers()):

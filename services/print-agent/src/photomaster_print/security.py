@@ -31,6 +31,12 @@ class HandoffStore:
         self._tickets: dict[str, _Ticket] = {}
         self._sessions: list[tuple[bytes, float]] = []
 
+    def invalidate(self) -> None:
+        """Invalidate all outstanding launch tickets and API sessions."""
+        with self._lock:
+            self._tickets.clear()
+            self._sessions.clear()
+
     def create(self, now: float) -> str:
         with self._lock:
             self._prune_tickets(now)

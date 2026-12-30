@@ -1,9 +1,12 @@
+import asyncio
+import threading
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import quote
 
+from httpx import ASGITransport, AsyncClient
 from fastapi.testclient import TestClient
 
 from photomaster_print.errors import AgentError
@@ -494,6 +497,70 @@ class PrintApiTests(unittest.TestCase):
             self.assertEqual(response.status_code, 403)
             self.assertNotIn("Access-Control-Allow-Origin", response.headers)
         self.assertEqual(self.application.service_calls(), [])
+
+
+class PrintApiConcurrencyTests(unittest.TestCase):
+    def test_blocked_preview_does_not_block_independent_health_request(self):
+        asyncio.run(self._assert_blocked_preview_does_not_block_health())
+
+    async def _assert_blocked_preview_does_not_block_health(self):
+        application = FakeApplication(Path("C:/private/photo.png"))
+        preview_started = threading.Event()
+        release_preview = threading.Event()
+
+        class BlockingPreviews:
+            def render(self, image_id, settings, soft_proof):
+                preview_started.set()
+                release_preview.wait()
+                return PREVIEW
+
+        application.previews = BlockingPreviews()
+        handoffs = HandoffStore()
+        ticket = handoffs.create(time.time())
+        from photomaster_print.api.app import create_app
+
+        app = create_app(application, handoffs)
+
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            exchanged = await client.post(
+                "/api/session/exchange",
+                headers={"Origin": ORIGIN},
+                json={"handoff": ticket},
+            )
+            headers = {
+                "Origin": ORIGIN,
+                TOKEN_HEADER: exchanged.json()["sessionToken"],
+            }
+            release_timer = threading.Timer(0.5, release_preview.set)
+            release_timer.daemon = True
+            release_timer.start()
+            preview_task = asyncio.create_task(
+                client.post(
+                    f"/api/images/{IMAGE.id}/preview",
+                    headers=headers,
+                    json={"settings": SETTINGS.to_dict(), "softProof": False},
+                )
+            )
+            try:
+                self.assertTrue(await asyncio.to_thread(preview_started.wait, 1))
+                health = await client.get("/api/health", headers=headers)
+                self.assertEqual(health.status_code, 200)
+                self.assertEqual(health.json(), {"status": "ok"})
+                self.assertFalse(
+                    release_preview.is_set(),
+                    "health completed only after the blocking preview was released",
+                )
+                preview = await preview_task
+                self.assertEqual(preview.status_code, 200)
+                self.assertEqual(preview.json(), PREVIEW.to_dict())
+            finally:
+                release_preview.set()
+                release_timer.cancel()
+                if not preview_task.done():
+                    await preview_task
 
 
 if __name__ == "__main__":

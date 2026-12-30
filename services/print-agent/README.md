@@ -59,7 +59,12 @@ image-size limits enforced by the agent. RAW decoding is not supported.
 For this vertical slice, color management is driver-managed. ICC conversion,
 soft-proofing, monitor profiling, gamut analysis, saved presets, test targets,
 and packaging are not implemented. Printer capabilities are reported from the
-installed driver; unsupported capabilities are not fabricated.
+installed driver, but the public capabilities describe only what the agent's
+print path can apply. Although some drivers advertise borderless printing, this
+GDI path cannot apply that option through a supported mechanism, so the agent
+reports `supportsBorderless: false` and rejects borderless settings before
+saving or queueing. Borderless printing is unavailable even when a driver
+advertises it.
 
 ## Manual Windows acceptance checklist
 
