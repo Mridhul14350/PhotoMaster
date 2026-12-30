@@ -377,6 +377,25 @@ class JobServiceTests(unittest.TestCase):
             shutdown_thread.join(2)
             self.wait_for_terminal_cleanup(queued.id)
 
+    def test_shutdown_surfaces_terminal_log_persistence_failure(self):
+        def fail_terminal_log(entry):
+            raise OSError("disk full")
+
+        self.store.add_print_log = fail_terminal_log
+
+        queued = self.service.create(self.image_id, SETTINGS)
+        completed = self.wait_for_status(queued.id, PrintJobStatus.COMPLETED)
+
+        self.assertIn("history could not be saved", completed.error_message)
+        self.assertEqual(completed.status, PrintJobStatus.COMPLETED)
+        with self.assertRaises(AgentError) as raised:
+            self.service.shutdown()
+
+        self.assertEqual(raised.exception.code, "JOB_LOG_PERSISTENCE_FAILED")
+        self.assertEqual(raised.exception.status, 503)
+        self.assertEqual(self.service.get(queued.id).status, PrintJobStatus.COMPLETED)
+        self.assertIn("history could not be saved", self.service.get(queued.id).error_message)
+
 
 if __name__ == "__main__":
     unittest.main()

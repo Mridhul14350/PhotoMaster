@@ -44,6 +44,7 @@ class JobService:
         self._jobs: dict[str, PrintJob] = {}
         self._cancel_events: dict[str, threading.Event] = {}
         self._job_details: dict[str, tuple[str, PrintSettings, str]] = {}
+        self._log_persistence_failures: dict[str, str] = {}
         self._active_job_id: str | None = None
         self._worker: threading.Thread | None = None
         self._shutting_down = False
@@ -116,6 +117,13 @@ class JobService:
                 self._cancel_events[job_id].set()
         if worker is not None and worker is not threading.current_thread():
             worker.join()
+        with self._lock:
+            if self._log_persistence_failures:
+                raise AgentError(
+                    "JOB_LOG_PERSISTENCE_FAILED",
+                    "A terminal print-job log could not be saved to local history.",
+                    503,
+                )
 
     def get(self, job_id: str) -> PrintJob:
         with self._lock:
@@ -287,10 +295,13 @@ class JobService:
                 )
             )
         except Exception:
+            persistence_error = "The job ended, but its local print history could not be saved."
+            with self._lock:
+                self._log_persistence_failures[job_id] = persistence_error
             error_message = (
-                "The job ended, but its local print history could not be saved."
+                persistence_error
                 if error_message is None
-                else error_message
+                else f"{error_message} {persistence_error}"
             )
 
         with self._lock:
