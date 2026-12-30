@@ -1,5 +1,9 @@
 """Windows printer enumeration using driver-reported DeviceCapabilities."""
 
+import os
+import xml.etree.ElementTree as ElementTree
+from collections.abc import Callable
+
 from ..errors import AgentError
 from ..models import (
     ColorOwner,
@@ -14,8 +18,141 @@ from ..models import (
 from .base import PrinterAdapter
 
 
+def _query_print_capabilities_xml(printer_name: str) -> bytes | None:
+    """Query the Windows Print Schema without changing printer defaults."""
+    if os.name != "nt":
+        return None
+
+    import ctypes
+    from ctypes import wintypes
+
+    ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+    prntvpt = ctypes.WinDLL("prntvpt.dll", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    co_initialize = ole32.CoInitializeEx
+    co_initialize.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    co_initialize.restype = ctypes.c_long
+    init_result = co_initialize(None, 0)
+    changed_mode = ctypes.c_long(0x80010106).value
+    if init_result < 0 and init_result != changed_mode:
+        return None
+
+    provider = ctypes.c_void_p()
+    stream = ctypes.c_void_p()
+    try:
+        open_provider = prntvpt.PTOpenProvider
+        open_provider.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        open_provider.restype = ctypes.c_long
+        if open_provider(printer_name, 1, ctypes.byref(provider)) < 0:
+            return None
+
+        create_stream = ole32.CreateStreamOnHGlobal
+        create_stream.argtypes = [
+            ctypes.c_void_p,
+            wintypes.BOOL,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        create_stream.restype = ctypes.c_long
+        if create_stream(None, True, ctypes.byref(stream)) < 0:
+            return None
+
+        get_capabilities = prntvpt.PTGetPrintCapabilities
+        get_capabilities.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        get_capabilities.restype = ctypes.c_long
+        if get_capabilities(provider, None, stream, None) < 0:
+            return None
+
+        get_hglobal = ole32.GetHGlobalFromStream
+        get_hglobal.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        get_hglobal.restype = ctypes.c_long
+        hglobal = ctypes.c_void_p()
+        if get_hglobal(stream, ctypes.byref(hglobal)) < 0:
+            return None
+
+        vtable = ctypes.cast(
+            stream,
+            ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)),
+        ).contents
+        seek = ctypes.WINFUNCTYPE(
+            ctypes.c_long,
+            ctypes.c_void_p,
+            ctypes.c_longlong,
+            wintypes.DWORD,
+            ctypes.POINTER(ctypes.c_ulonglong),
+        )(vtable[5])
+        stream_length = ctypes.c_ulonglong()
+        if seek(stream, 0, 2, ctypes.byref(stream_length)) < 0 or not stream_length.value:
+            return None
+
+        global_lock = kernel32.GlobalLock
+        global_lock.argtypes = [ctypes.c_void_p]
+        global_lock.restype = ctypes.c_void_p
+        data_pointer = global_lock(hglobal)
+        if not data_pointer:
+            return None
+        try:
+            return ctypes.string_at(data_pointer, stream_length.value)
+        finally:
+            kernel32.GlobalUnlock(hglobal)
+    except Exception:
+        return None
+    finally:
+        if stream.value:
+            vtable = ctypes.cast(
+                stream,
+                ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)),
+            ).contents
+            release = ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)(vtable[2])
+            release(stream)
+        if provider.value:
+            close_provider = prntvpt.PTCloseProvider
+            close_provider.argtypes = [ctypes.c_void_p]
+            close_provider.restype = ctypes.c_long
+            close_provider(provider)
+        if init_result >= 0:
+            ole32.CoUninitialize()
+
+
+def _reports_borderless(capabilities_xml: bytes | str | None) -> bool:
+    if not capabilities_xml:
+        return False
+    try:
+        root = ElementTree.fromstring(capabilities_xml)
+    except (ElementTree.ParseError, TypeError, ValueError):
+        return False
+
+    def local_name(value: str) -> str:
+        return value.rsplit("}", 1)[-1].rsplit(":", 1)[-1]
+
+    for feature in root.iter():
+        if (
+            local_name(feature.tag) == "Feature"
+            and local_name(feature.attrib.get("name", "")) == "PageBorderless"
+        ):
+            return any(
+                local_name(option.tag) == "Option"
+                and local_name(option.attrib.get("name", "")) == "Borderless"
+                for option in feature
+            )
+    return False
+
+
 class WindowsPrinterAdapter(PrinterAdapter):
-    def __init__(self, win32print_module=None, win32con_module=None) -> None:
+    def __init__(
+        self,
+        win32print_module=None,
+        win32con_module=None,
+        print_ticket_query: Callable[[str], bytes | str | None] | None = None,
+    ) -> None:
         try:
             if win32print_module is None:
                 import win32print as win32print_module
@@ -29,6 +166,11 @@ class WindowsPrinterAdapter(PrinterAdapter):
             ) from error
         self._win32print = win32print_module
         self._win32con = win32con_module
+        self._print_ticket_query = (
+            print_ticket_query
+            if print_ticket_query is not None
+            else _query_print_capabilities_xml
+        )
         self._settings: dict[str, PrintSettings] = {}
 
     def list_printers(self) -> list[PrinterSummary]:
@@ -98,12 +240,16 @@ class WindowsPrinterAdapter(PrinterAdapter):
             for x_dpi, y_dpi in capability("DC_ENUMRESOLUTIONS")
             if x_dpi > 0 and y_dpi > 0
         )
+        try:
+            borderless_xml = self._print_ticket_query(printer_name)
+        except Exception:
+            borderless_xml = None
 
         return PrinterCapabilities(
             paper_sizes=papers,
             media_types=media_types,
             quality_levels=quality_levels,
-            supports_borderless=False,
+            supports_borderless=_reports_borderless(borderless_xml),
             color_owners=[ColorOwner.DRIVER],
         )
 

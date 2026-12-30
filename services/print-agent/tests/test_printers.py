@@ -195,6 +195,46 @@ class WindowsPrinterAdapterTests(unittest.TestCase):
         )
         self.assertEqual(self.api.assert_called_with, ("Photo Printer", "USB001"))
 
+    def test_reports_borderless_when_driver_print_ticket_advertises_it(self):
+        xml = b"""\
+            <psf:PrintCapabilities
+                xmlns:psf="http://schemas.microsoft.com/windows/2003/08/printing/printschemaframework"
+                xmlns:psk="http://schemas.microsoft.com/windows/2003/08/printing/printschemakeywords">
+              <psf:Feature name="psk:PageBorderless">
+                <psf:Option name="psk:Borderless" />
+                <psf:Option name="psk:None" />
+              </psf:Feature>
+            </psf:PrintCapabilities>
+        """
+        query_calls = []
+        adapter = WindowsPrinterAdapter(
+            self.api,
+            FakeWin32Con,
+            lambda printer_name: query_calls.append(printer_name) or xml,
+        )
+
+        self.assertTrue(adapter.get_capabilities("Photo Printer").supports_borderless)
+        self.assertEqual(query_calls, ["Photo Printer"])
+
+    def test_keeps_borderless_false_when_driver_reports_no_borderless_option(self):
+        xml = b"""\
+            <psf:PrintCapabilities
+                xmlns:psf="http://schemas.microsoft.com/windows/2003/08/printing/printschemaframework"
+                xmlns:psk="http://schemas.microsoft.com/windows/2003/08/printing/printschemakeywords">
+              <psf:Feature name="psk:PageBorderless">
+                <psf:Option name="psk:None" />
+              </psf:Feature>
+            </psf:PrintCapabilities>
+        """
+        adapter = WindowsPrinterAdapter(self.api, FakeWin32Con, lambda _: xml)
+
+        self.assertFalse(adapter.get_capabilities("Photo Printer").supports_borderless)
+
+    def test_keeps_borderless_false_when_print_ticket_capabilities_are_unavailable(self):
+        adapter = WindowsPrinterAdapter(self.api, FakeWin32Con, lambda _: None)
+
+        self.assertFalse(adapter.get_capabilities("Photo Printer").supports_borderless)
+
     def test_reads_driver_default_settings_without_inventing_paper_geometry(self):
         self.assertEqual(
             self.adapter.get_settings("Photo Printer"),

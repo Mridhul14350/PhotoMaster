@@ -20,3 +20,18 @@ Implemented SQLite persistence at `%LOCALAPPDATA%\PhotoMaster\PrintAgent\state.s
 - PASS: `Set-Location services\print-agent; $env:PYTHONPATH = "src"; python -m unittest discover -s tests -v` — `Ran 35 tests ... OK (skipped=1)`.
 - PASS: `node C:\Users\Mridhul\.copilot\skills\da-verify\scripts\run-checks.mjs --stage fast` — `PASS typecheck: npm run typecheck --silent`; `RESULT: pass (stage fast)`. Lint was not configured.
 - The Windows dependency check was skipped with reason: `Windows adapter hardware check skipped: pywin32 is unavailable; injected fake-adapter tests cover printer service behavior.` No physical print or protocol registration was run.
+
+## Fix-loop round 1 — borderless capability
+
+The original adapter hardcoded `supports_borderless=False`; this caused a supported option to be hidden and rejected. Microsoft documents a generic driver capability route outside `DeviceCapabilities`: `PTGetPrintCapabilities` returns Print Schema XML, and the PrintTicket API exposes `PageBorderlessFeature`. The Windows adapter now uses `PTOpenProvider` / `PTGetPrintCapabilities` from `prntvpt.dll`, reads the returned `IStream` as XML, and sets support only when the `PageBorderless` feature explicitly contains the `Borderless` option. Missing, malformed, unsupported, or failed capability responses remain `False`. No Windows defaults are changed.
+
+Evidence:
+- Microsoft Print Ticket API: https://learn.microsoft.com/en-us/windows/win32/printdocs/print-ticket-api-functions
+- `PTGetPrintCapabilities` returns capabilities formatted in XML Print Schema: https://learn.microsoft.com/en-us/windows/win32/api/prntvpt/nf-prntvpt-ptgetprintcapabilities
+- The Windows PrintTicket API exposes `PageBorderlessFeature`: https://learn.microsoft.com/en-us/uwp/api/windows.graphics.printing.printticket.printticketcapabilities.pageborderlessfeature
+
+Test-first evidence:
+- RED: `Set-Location services\print-agent; $env:PYTHONPATH = "src"; python -m unittest discover -s tests -p "test_printers.py" -v` — injected explicit borderless capability test failed with `TypeError: WindowsPrinterAdapter.__init__() takes from 1 to 3 positional arguments but 4 were given`.
+- PASS: same command — `Ran 14 tests ... OK (skipped=1)`. Covers explicit `Borderless`, driver-reported `None`, and unavailable capability data.
+- PASS: `node C:\Users\Mridhul\.copilot\skills\da-verify\scripts\run-checks.mjs --stage fast` — `PASS typecheck: npm run typecheck --silent`; `RESULT: pass (stage fast)`.
+- Native PrintTicket querying was not exercised against a real printer because pywin32/printer hardware is unavailable here; injected query responses verify parsing and conservative fallback. No real print was run.
