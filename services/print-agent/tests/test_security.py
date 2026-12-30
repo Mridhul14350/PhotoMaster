@@ -83,6 +83,88 @@ class HandoffStoreTests(unittest.TestCase):
         self.assertEqual(len(responses), 1)
         self.assertEqual(failures, ["HANDOFF_REUSED"] * 11)
 
+    def test_ticket_capacity_is_retained_through_replay_window_then_pruned(self):
+        store = HandoffStore()
+        consumed_ticket = store.create(now=100)
+        expired_ticket = store.create(now=100)
+        store.exchange(consumed_ticket, ORIGIN, now=100)
+        tickets = [store.create(now=100) for _ in range(254)]
+
+        self.assert_agent_error(
+            "AGENT_BUSY",
+            503,
+            lambda: store.create(now=219),
+        )
+        self.assert_agent_error(
+            "HANDOFF_REUSED",
+            401,
+            lambda: store.exchange(consumed_ticket, ORIGIN, now=219),
+        )
+        self.assert_agent_error(
+            "HANDOFF_EXPIRED",
+            401,
+            lambda: store.exchange(expired_ticket, ORIGIN, now=219),
+        )
+
+        new_ticket = store.create(now=220)
+        self.assertTrue(new_ticket)
+        self.assert_agent_error(
+            "HANDOFF_INVALID",
+            401,
+            lambda: store.exchange(consumed_ticket, ORIGIN, now=220),
+        )
+        self.assertEqual(len(tickets), 254)
+
+    def test_validate_session_prunes_expired_session_records(self):
+        store = HandoffStore()
+        ticket = store.create(now=100)
+        response = store.exchange(ticket, ORIGIN, now=100)
+
+        self.assertFalse(store.validate_session(response.session_token, now=1900))
+        self.assertEqual(len(store._sessions), 0)
+
+    def test_session_capacity_returns_busy_without_consuming_ticket_or_evicting_live_sessions(self):
+        store = HandoffStore()
+        responses = []
+        for index in range(64):
+            now = 100 + index * (59 / 63)
+            ticket = store.create(now=now)
+            responses.append(store.exchange(ticket, ORIGIN, now=now))
+
+        retry_ticket = store.create(now=1899)
+        self.assert_agent_error(
+            "AGENT_BUSY",
+            503,
+            lambda: store.exchange(retry_ticket, ORIGIN, now=1899),
+        )
+
+        self.assertFalse(store.validate_session(responses[0].session_token, now=1900))
+        self.assertEqual(len(store._sessions), 63)
+        for response in responses[1:]:
+            self.assertTrue(store.validate_session(response.session_token, now=1900))
+
+        retry_response = store.exchange(retry_ticket, ORIGIN, now=1900)
+        self.assertTrue(store.validate_session(retry_response.session_token, now=1900))
+
+    def test_exchange_prunes_expired_sessions_before_checking_capacity(self):
+        store = HandoffStore()
+        responses = []
+        for index in range(64):
+            now = 100 + index * (59 / 63)
+            ticket = store.create(now=now)
+            responses.append(store.exchange(ticket, ORIGIN, now=now))
+        retry_ticket = store.create(now=1899)
+        self.assert_agent_error(
+            "AGENT_BUSY",
+            503,
+            lambda: store.exchange(retry_ticket, ORIGIN, now=1899),
+        )
+
+        retry_response = store.exchange(retry_ticket, ORIGIN, now=1900)
+
+        self.assertFalse(store.validate_session(responses[0].session_token, now=1900))
+        self.assertTrue(store.validate_session(retry_response.session_token, now=1900))
+
     def test_tickets_and_session_tokens_are_random_and_distinct(self):
         store = HandoffStore()
         tickets = [store.create(now=100) for _ in range(2)]
