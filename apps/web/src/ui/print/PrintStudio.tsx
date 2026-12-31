@@ -28,7 +28,7 @@ type BatchPhoto = {
   id: number;
   file: File;
   image: ImageMetadata | null;
-  status: "uploading" | "ready" | "queued" | "printing" | "completed" | "failed";
+  status: "pending" | "uploading" | "ready" | "queued" | "printing" | "completed" | "failed";
   error: string;
 };
 
@@ -89,6 +89,7 @@ export function PrintStudio() {
   const [photos, setPhotos] = useState<BatchPhoto[]>([]);
   const [batchBusy, setBatchBusy] = useState(false);
   const [batchPaused, setBatchPaused] = useState(false);
+  const [uploadPaused, setUploadPaused] = useState(false);
   const attemptId = useRef(0);
   const photoFileRef = useRef<HTMLInputElement>(null);
   const photoIdRef = useRef(0);
@@ -261,47 +262,61 @@ export function PrintStudio() {
     setImage(null);
     setPhotos([]);
     setBatchPaused(false);
+    setUploadPaused(false);
     setPreview(null);
     setPreviewSettingsKey("");
     setJob(null);
+  };
+
+  const uploadPhotos = async (items: BatchPhoto[]) => {
+    if (!api || items.length === 0 || batchBusyRef.current) return;
+    batchBusyRef.current = true;
+    setBatchBusy(true);
+    let selectFirstUploadedImage = !image;
+    try {
+      for (const item of items) {
+        setPhotos((current) => current.map((photo) =>
+          photo.id === item.id ? { ...photo, status: "uploading", error: "" } : photo
+        ));
+        try {
+          const uploaded = await api.uploadImage(item.file);
+          setPhotos((current) => current.map((photo) =>
+            photo.id === item.id ? { ...photo, image: uploaded, status: "ready", error: "" } : photo
+          ));
+          if (selectFirstUploadedImage) {
+            selectFirstUploadedImage = false;
+            setImage(uploaded);
+            setPreview(null);
+            setPreviewSettingsKey("");
+          }
+        } catch (error) {
+          setPhotos((current) => current.map((photo) =>
+            photo.id === item.id ? { ...photo, status: "failed", error: messageOf(error) } : photo
+          ));
+          setUploadPaused(true);
+          break;
+        }
+      }
+    } finally {
+      batchBusyRef.current = false;
+      setBatchBusy(false);
+    }
   };
 
   const choosePhotos = async (files: FileList) => {
     if (!api || batchBusyRef.current) return;
     const selectedFiles = Array.from(files);
     if (selectedFiles.length === 0) return;
-    batchBusyRef.current = true;
-    setBatchBusy(true);
     setActionError("");
-    const items = selectedFiles.map((file) => ({
+    const items: BatchPhoto[] = selectedFiles.map((file) => ({
       id: ++photoIdRef.current,
       file,
       image: null,
-      status: "uploading" as const,
+      status: "pending",
       error: "",
     }));
     setPhotos((current) => [...current, ...items]);
-    let selectFirstUploadedImage = !image;
-    for (const item of items) {
-      try {
-        const uploaded = await api.uploadImage(item.file);
-        setPhotos((current) => current.map((photo) =>
-          photo.id === item.id ? { ...photo, image: uploaded, status: "ready", error: "" } : photo
-        ));
-        if (selectFirstUploadedImage) {
-          selectFirstUploadedImage = false;
-          setImage(uploaded);
-          setPreview(null);
-          setPreviewSettingsKey("");
-        }
-      } catch (error) {
-        setPhotos((current) => current.map((photo) =>
-          photo.id === item.id ? { ...photo, status: "failed", error: messageOf(error) } : photo
-        ));
-      }
-    }
-    batchBusyRef.current = false;
-    setBatchBusy(false);
+    void uploadPhotos(items);
   };
 
   const movePhoto = (id: number, direction: -1 | 1) => {
@@ -655,6 +670,27 @@ export function PrintStudio() {
                   </li>
                 ))}
               </ol>
+              {uploadPaused && photos.some((photo) => photo.status === "pending") && (
+                <div className="print-batch-choice" role="group" aria-label="After upload failure">
+                  <p role="status">A photo could not be uploaded. Choose what to do with the remaining photos.</p>
+                  <button
+                    type="button"
+                    className="secondary small-button"
+                    onClick={() => void uploadPhotos(photos.filter((photo) => photo.status === "pending"))}
+                    disabled={batchBusy}
+                  >
+                    Continue uploads
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary small-button"
+                    onClick={() => setUploadPaused(false)}
+                    disabled={batchBusy}
+                  >
+                    Stop remaining uploads
+                  </button>
+                </div>
+              )}
               {batchPaused && photos.some((photo) => photo.status === "ready") && (
                 <div className="print-batch-choice" role="group" aria-label="After print failure">
                   <p role="status">A photo failed. Choose what to do with the remaining photos.</p>

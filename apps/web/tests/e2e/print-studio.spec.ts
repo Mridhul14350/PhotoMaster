@@ -499,6 +499,48 @@ test("paper orientation updates the preview and dimensions sent to print", async
   });
 });
 
+test("upload failure pauses later selected photos until Continue uploads them", async ({ page }) => {
+  const requests = await fakeLoopback(page, { failedUploads: ["first.jpg"] });
+  await page.goto("/print-studio/");
+  await connectWithConfiguredAgent(page);
+  await choosePhotos(page, [
+    { name: "first.jpg", mimeType: "image/jpeg", buffer: Buffer.from("first photo") },
+    { name: "second.jpg", mimeType: "image/jpeg", buffer: Buffer.from("second photo") },
+    { name: "third.jpg", mimeType: "image/jpeg", buffer: Buffer.from("third photo") },
+  ]);
+  const rows = page.locator(".print-batch li");
+  await expect(rows).toHaveCount(3);
+  await expect(rows.nth(0).locator(".print-batch-status")).toHaveText("failed");
+  await expect(rows.nth(1).locator(".print-batch-status")).toHaveText("pending");
+  await expect(rows.nth(2).locator(".print-batch-status")).toHaveText("pending");
+  const uploads = () => requests
+    .filter((request) => request.url === "/api/images" && request.method === "POST")
+    .map((request) => request.headers["x-photo-filename"]);
+  expect(uploads()).toEqual(["first.jpg"]);
+
+  await page.getByRole("button", { name: "Continue uploads" }).click();
+  await expect(page.locator(".print-batch-status")).toHaveText(["failed", "ready", "ready"]);
+  expect(uploads()).toEqual(["first.jpg", "second.jpg", "third.jpg"]);
+});
+
+test("Stop after upload failure leaves later selected photos pending", async ({ page }) => {
+  const requests = await fakeLoopback(page, { failedUploads: ["first.jpg"] });
+  await page.goto("/print-studio/");
+  await connectWithConfiguredAgent(page);
+  await choosePhotos(page, [
+    { name: "first.jpg", mimeType: "image/jpeg", buffer: Buffer.from("first photo") },
+    { name: "second.jpg", mimeType: "image/jpeg", buffer: Buffer.from("second photo") },
+    { name: "third.jpg", mimeType: "image/jpeg", buffer: Buffer.from("third photo") },
+  ]);
+  const rows = page.locator(".print-batch li");
+  await expect(rows.nth(0).locator(".print-batch-status")).toHaveText("failed");
+  await expect(page.getByRole("button", { name: "Stop remaining uploads" })).toBeVisible();
+  await page.getByRole("button", { name: "Stop remaining uploads" }).click();
+  await expect(page.locator(".print-batch-status")).toHaveText(["failed", "pending", "pending"]);
+  expect(requests.filter((request) => request.url === "/api/images" && request.method === "POST"))
+    .toHaveLength(1);
+});
+
 test("batch selection preserves order, isolates upload errors, and supports remove, reorder, and retry", async ({ page }) => {
   await fakeLoopback(page, { failedUploads: ["bad.jpg"] });
   await page.goto("/print-studio/");
