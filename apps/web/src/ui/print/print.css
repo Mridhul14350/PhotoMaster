@@ -236,20 +236,23 @@
 
 .print-image-metadata,
 .print-recent-jobs,
-.print-job-status {
+.print-job-status,
+.print-batch {
   margin-top: 18px;
   padding-top: 15px;
   border-top: 1px solid var(--line);
 }
 
 .print-image-metadata h3,
-.print-recent-jobs h3 {
+.print-recent-jobs h3,
+.print-batch h3 {
   margin: 0 0 7px;
   font-size: 14px;
 }
 
 .print-image-metadata p,
 .print-job-status p,
+.print-batch p,
 .print-recent-jobs p {
   margin: 4px 0;
   font-size: 13px;
@@ -301,6 +304,71 @@
 
 .print-job-status button {
   margin-top: 8px;
+}
+
+.print-batch ol {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding-inline-start: 22px;
+}
+
+.print-batch li {
+  padding-inline-start: 3px;
+  overflow-wrap: anywhere;
+}
+
+.print-batch-photo {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  text-align: start;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.print-batch-photo:disabled {
+  color: var(--muted);
+  cursor: default;
+}
+
+.print-batch-status {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 12px;
+  text-transform: capitalize;
+}
+
+.print-batch-status.is-completed {
+  color: var(--accent);
+}
+
+.print-batch-status.is-failed,
+.print-batch .print-error {
+  color: var(--warn);
+}
+
+.print-batch-actions,
+.print-batch-choice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.print-batch-choice {
+  display: block;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+}
+
+.print-batch-choice p {
+  margin: 0 0 8px;
 }
 
 .print-recent-jobs ul {

@@ -309,7 +309,7 @@ class JobServiceTests(unittest.TestCase):
         self.assertTrue(failed.error_message)
         self.assertEqual(StateStore(self.database).list_print_logs()[0].job_status, PrintJobStatus.FAILED)
 
-    def test_only_one_queued_or_printing_job_is_allowed(self):
+    def test_batch_submission_is_ordered_and_serial(self):
         self.adapter.submission_release.clear()
         first = self.service.create(self.image_id, SETTINGS)
         self.assertTrue(self.adapter.submit_entered.wait(2))
@@ -318,6 +318,17 @@ class JobServiceTests(unittest.TestCase):
             self.service.create(self.image_id, SETTINGS)
 
         self.assertEqual(raised.exception.code, "JOB_ALREADY_ACTIVE")
+        self.assertEqual(len(self.adapter.submitted), 1)
+        self.adapter.submission_release.set()
+        self.wait_for_status(first.id, PrintJobStatus.COMPLETED)
+
+        self.adapter.submission_release.clear()
+        self.adapter.submit_entered.clear()
+        second = self.service.create(self.image_id, SETTINGS)
+        self.assertTrue(self.adapter.submit_entered.wait(2))
+        self.assertEqual(len(self.adapter.submitted), 2)
+        self.adapter.submission_release.set()
+        self.assertEqual(self.wait_for_status(second.id, PrintJobStatus.COMPLETED).status, PrintJobStatus.COMPLETED)
         self.assertEqual(raised.exception.status, 409)
         self.adapter.submission_release.set()
         self.wait_for_status(first.id, PrintJobStatus.COMPLETED)

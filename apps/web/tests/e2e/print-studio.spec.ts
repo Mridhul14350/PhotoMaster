@@ -1,4 +1,4 @@
-import { expect, test, type Page, type Route } from "@playwright/test";
+import { expect, test, type FileChooser, type Page, type Route } from "@playwright/test";
 
 const PORT = 43871;
 const API = `http://127.0.0.1:${PORT}`;
@@ -23,10 +23,17 @@ const SETTINGS = {
 type FakeOptions = {
   failRequests?: number;
   previewDelayMs?: number;
+  failedUploads?: string[];
+  failedJobs?: number[];
+  pendingJobs?: boolean;
 };
 
 async function fakeLoopback(page: Page, options: FakeOptions = {}) {
   let failuresLeft = options.failRequests ?? 0;
+  let uploadNumber = 0;
+  let jobNumber = 0;
+  const failedUploads = new Set(options.failedUploads ?? []);
+  const jobs = new Map<string, { status: "queued" | "completed" | "failed"; errorMessage?: string }>();
   const requests: { url: string; method: string; headers: Record<string, string>; body: string }[] = [];
 
   await page.route(`${API}/**`, async (route: Route) => {
@@ -116,19 +123,32 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
     } else if (url.pathname === "/api/presets" || url.pathname === "/api/logs/prints") {
       await route.fulfill({ status: 200, headers: cors, contentType: "application/json", body: "[]" });
     } else if (url.pathname === "/api/images" && method === "POST") {
+      const fileName = decodeURIComponent(headers["x-photo-filename"] ?? "");
+      if (failedUploads.has(fileName)) {
+        failedUploads.delete(fileName);
+        await route.fulfill({
+          status: 422,
+          headers: cors,
+          contentType: "application/json",
+          body: JSON.stringify({ error: { code: "INVALID_IMAGE", message: "Synthetic invalid image." } }),
+        });
+        return;
+      }
+      const imageId = `synthetic-image-${++uploadNumber}`;
       await route.fulfill({
         status: 200,
         headers: cors,
         contentType: "application/json",
-        body: JSON.stringify({ id: "synthetic-image" }),
+        body: JSON.stringify({ id: imageId }),
       });
-    } else if (url.pathname === "/api/images/synthetic-image") {
+    } else if (/^\/api\/images\/synthetic-image-\d+$/.test(url.pathname)) {
+      const imageId = url.pathname.split("/").at(-1)!;
       await route.fulfill({
         status: 200,
         headers: cors,
         contentType: "application/json",
         body: JSON.stringify({
-          id: "synthetic-image",
+          id: imageId,
           fileName: "synthetic-photo.svg",
           widthPx: 1200,
           heightPx: 1800,
@@ -154,27 +174,44 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
         }),
       });
     } else if (url.pathname === "/api/print/jobs" && method === "POST") {
+      const id = `synthetic-job-${++jobNumber}`;
+      const status = options.pendingJobs
+        ? "queued"
+        : options.failedJobs?.includes(jobNumber) ? "failed" : "completed";
+      jobs.set(id, {
+        status,
+        ...(status === "failed" ? { errorMessage: "Synthetic print failure." } : {}),
+      });
       await route.fulfill({
         status: 200,
         headers: cors,
         contentType: "application/json",
         body: JSON.stringify({
-          id: "synthetic-job",
-          status: "completed",
-          progressPercent: 100,
+          id,
+          status,
+          progressPercent: status === "queued" ? 0 : 100,
           canCancel: false,
+          ...(status === "failed" ? { errorMessage: "Synthetic print failure." } : {}),
         }),
       });
-    } else if (url.pathname === "/api/print/jobs/synthetic-job") {
+    } else if (/^\/api\/print\/jobs\/synthetic-job-\d+$/.test(url.pathname)) {
+      const id = url.pathname.split("/").at(-1)!;
+      const job = jobs.get(id)!;
+      if (job.status === "queued") {
+        const number = Number(id.split("-").at(-1));
+        job.status = options.failedJobs?.includes(number) ? "failed" : "completed";
+        if (job.status === "failed") job.errorMessage = "Synthetic print failure.";
+      }
       await route.fulfill({
         status: 200,
         headers: cors,
         contentType: "application/json",
         body: JSON.stringify({
-          id: "synthetic-job",
-          status: "completed",
+          id,
+          status: job.status,
           progressPercent: 100,
           canCancel: false,
+          ...(job.errorMessage ? { errorMessage: job.errorMessage } : {}),
         }),
       });
     } else {
@@ -189,6 +226,21 @@ async function connectWithConfiguredAgent(page: Page) {
   await page.getByLabel("Connection token").fill(TOKEN);
   await page.getByRole("button", { name: "Connect" }).click();
   await expect(page.getByRole("status")).toContainText("Connected to the local Print Agent");
+}
+
+async function choosePhotos(page: Page, files: Parameters<FileChooser["setFiles"]>[0]) {
+  const chooserPromise = page.waitForEvent("filechooser");
+  await page.locator(".print-preview-panel .print-panel-heading button").click();
+  await (await chooserPromise).setFiles(files);
+}
+
+async function uploadBatch(page: Page) {
+  await choosePhotos(page, [
+    { name: "first.jpg", mimeType: "image/jpeg", buffer: Buffer.from("first photo") },
+    { name: "second.jpg", mimeType: "image/jpeg", buffer: Buffer.from("second photo") },
+  ]);
+  await expect(page.locator(".print-batch-status")).toHaveText(["ready", "ready"]);
+  await expect(page.getByRole("button", { name: "Print photos one per page" })).toBeEnabled();
 }
 
 test("quality uses semantic labels only when the driver reports them", async ({ page }) => {
@@ -343,15 +395,12 @@ test("print readiness requires a current preview and supported settings", async 
   const requests = await fakeLoopback(page, { previewDelayMs: 250 });
   await page.goto("/print-studio/");
   await connectWithConfiguredAgent(page);
-  const printButton = page.getByRole("button", { name: "Print photo" });
+  const printButton = page.getByRole("button", { name: "Print photos one per page" });
   await expect(printButton).toBeDisabled();
   const uploadRequestPromise = page.waitForRequest((request) =>
     new URL(request.url()).pathname === "/api/images"
   );
-  const fileChooserPromise = page.waitForEvent("filechooser");
-  await page.getByRole("button", { name: "Choose photo" }).click();
-  const fileChooser = await fileChooserPromise;
-  await fileChooser.setFiles({
+  await choosePhotos(page, {
     name: "synthetic-photo.jpg",
     mimeType: "image/jpeg",
     buffer: Buffer.from("synthetic image bytes"),
@@ -406,10 +455,7 @@ test("paper orientation updates the preview and dimensions sent to print", async
   await page.goto("/print-studio/");
   await connectWithConfiguredAgent(page);
 
-  const fileChooserPromise = page.waitForEvent("filechooser");
-  await page.getByRole("button", { name: "Choose photo" }).click();
-  const fileChooser = await fileChooserPromise;
-  await fileChooser.setFiles({
+  await choosePhotos(page, {
     name: "synthetic-photo.jpg",
     mimeType: "image/jpeg",
     buffer: Buffer.from("synthetic image bytes"),
@@ -445,12 +491,77 @@ test("paper orientation updates the preview and dimensions sent to print", async
   const printRequestPromise = page.waitForRequest((request) =>
     new URL(request.url()).pathname === "/api/print/jobs" && request.method() === "POST"
   );
-  await page.getByRole("button", { name: "Print photo" }).click();
+  await page.getByRole("button", { name: "Print photos one per page" }).click();
   const printRequest = await printRequestPromise;
   expect(JSON.parse(printRequest.postData() ?? "{}").settings).toMatchObject({
     widthMm: 152.4,
     heightMm: 101.6,
   });
+});
+
+test("batch selection preserves order, isolates upload errors, and supports remove, reorder, and retry", async ({ page }) => {
+  await fakeLoopback(page, { failedUploads: ["bad.jpg"] });
+  await page.goto("/print-studio/");
+  await connectWithConfiguredAgent(page);
+  await choosePhotos(page, [
+    { name: "bad.jpg", mimeType: "image/jpeg", buffer: Buffer.from("invalid photo") },
+    { name: "second.jpg", mimeType: "image/jpeg", buffer: Buffer.from("second photo") },
+    { name: "third.jpg", mimeType: "image/jpeg", buffer: Buffer.from("third photo") },
+  ]);
+  const rows = page.locator(".print-batch li");
+  await expect(rows).toHaveCount(3);
+  await expect(rows.nth(0)).toContainText("bad.jpg");
+  await expect(rows.nth(0)).toContainText("Synthetic invalid image.");
+  await expect(rows.nth(1)).toContainText("second.jpg");
+  await expect(rows.nth(2)).toContainText("third.jpg");
+
+  await page.getByRole("button", { name: "Move third.jpg up" }).click();
+  await expect(rows.nth(1)).toContainText("third.jpg");
+  await page.getByRole("button", { name: "Remove second.jpg" }).click();
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(0)).toContainText("bad.jpg");
+
+  await expect(page.getByRole("button", { name: "Retry bad.jpg" })).toBeEnabled();
+  await page.getByRole("button", { name: "Retry bad.jpg" }).click();
+  await expect(rows.nth(0).locator(".print-batch-status")).toHaveText("ready");
+});
+
+test("a failed batch item can continue with later photos in order and serially", async ({ page }) => {
+  const requests = await fakeLoopback(page, { failedJobs: [1], pendingJobs: true });
+  await page.goto("/print-studio/");
+  await connectWithConfiguredAgent(page);
+  await uploadBatch(page);
+  await page.getByRole("button", { name: "Print photos one per page" }).click();
+  await expect(page.getByRole("button", { name: "Continue remaining photos" })).toBeVisible();
+  await page.getByRole("button", { name: "Continue remaining photos" }).click();
+  await expect(page.locator(".print-batch-status")).toHaveText(["failed", "completed"]);
+
+  const jobPosts = requests.filter((request) => request.url === "/api/print/jobs" && request.method === "POST");
+  expect(jobPosts.map((request) => JSON.parse(request.body).imageId)).toEqual([
+    "synthetic-image-1",
+    "synthetic-image-2",
+  ]);
+  const firstJobFinished = requests.findIndex((request) => request.url === "/api/print/jobs/synthetic-job-1");
+  const secondJobStarted = requests.findIndex((request) =>
+    request.url === "/api/print/jobs" &&
+    request.method === "POST" &&
+    JSON.parse(request.body).imageId === "synthetic-image-2"
+  );
+  expect(firstJobFinished).toBeGreaterThan(-1);
+  expect(secondJobStarted).toBeGreaterThan(firstJobFinished);
+});
+
+test("a failed batch item can stop the remaining photos", async ({ page }) => {
+  const requests = await fakeLoopback(page, { failedJobs: [1], pendingJobs: true });
+  await page.goto("/print-studio/");
+  await connectWithConfiguredAgent(page);
+  await uploadBatch(page);
+  await page.getByRole("button", { name: "Print photos one per page" }).click();
+  await expect(page.getByRole("button", { name: "Stop remaining photos" })).toBeVisible();
+  await page.getByRole("button", { name: "Stop remaining photos" }).click();
+  await expect(page.locator(".print-batch-status")).toHaveText(["failed", "ready"]);
+  expect(requests.filter((request) => request.url === "/api/print/jobs" && request.method === "POST"))
+    .toHaveLength(1);
 });
 
 test("Print Studio remains readable in dark mode at desktop and mobile widths", async ({ page }) => {

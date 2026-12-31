@@ -24,6 +24,13 @@ import "./print.css";
 
 type ConnectionState = "disconnected" | "connecting" | "connected" | "error";
 type PaperOrientation = "portrait" | "landscape";
+type BatchPhoto = {
+  id: number;
+  file: File;
+  image: ImageMetadata | null;
+  status: "uploading" | "ready" | "queued" | "printing" | "completed" | "failed";
+  error: string;
+};
 
 const previewKey = (settings: PrintSettings, softProof: boolean) =>
   JSON.stringify({ settings, softProof });
@@ -79,8 +86,13 @@ export function PrintStudio() {
   const [softProof, setSoftProof] = useState(true);
   const [job, setJob] = useState<PrintJob | null>(null);
   const [actionError, setActionError] = useState("");
+  const [photos, setPhotos] = useState<BatchPhoto[]>([]);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [batchPaused, setBatchPaused] = useState(false);
   const attemptId = useRef(0);
   const photoFileRef = useRef<HTMLInputElement>(null);
+  const photoIdRef = useRef(0);
+  const batchBusyRef = useRef(false);
 
   const connectWithConnection = useCallback(async (connectionDetails: PrintAgentConnection) => {
     const attempt = ++attemptId.current;
@@ -223,6 +235,7 @@ export function PrintStudio() {
   };
 
   const disconnect = () => {
+    if (batchBusyRef.current) return;
     ++attemptId.current;
     setApi(null);
     try {
@@ -246,21 +259,71 @@ export function PrintStudio() {
     setRecentJobs([]);
     setSettings(null);
     setImage(null);
+    setPhotos([]);
+    setBatchPaused(false);
     setPreview(null);
     setPreviewSettingsKey("");
     setJob(null);
   };
 
-  const choosePhoto = async (file: File) => {
-    if (!api) return;
+  const choosePhotos = async (files: FileList) => {
+    if (!api || batchBusyRef.current) return;
+    const selectedFiles = Array.from(files);
+    if (selectedFiles.length === 0) return;
+    batchBusyRef.current = true;
+    setBatchBusy(true);
     setActionError("");
-    try {
-      const selected = await api.uploadImage(file);
-      setImage(selected);
+    const items = selectedFiles.map((file) => ({
+      id: ++photoIdRef.current,
+      file,
+      image: null,
+      status: "uploading" as const,
+      error: "",
+    }));
+    setPhotos((current) => [...current, ...items]);
+    let selectFirstUploadedImage = !image;
+    for (const item of items) {
+      try {
+        const uploaded = await api.uploadImage(item.file);
+        setPhotos((current) => current.map((photo) =>
+          photo.id === item.id ? { ...photo, image: uploaded, status: "ready", error: "" } : photo
+        ));
+        if (selectFirstUploadedImage) {
+          selectFirstUploadedImage = false;
+          setImage(uploaded);
+          setPreview(null);
+          setPreviewSettingsKey("");
+        }
+      } catch (error) {
+        setPhotos((current) => current.map((photo) =>
+          photo.id === item.id ? { ...photo, status: "failed", error: messageOf(error) } : photo
+        ));
+      }
+    }
+    batchBusyRef.current = false;
+    setBatchBusy(false);
+  };
+
+  const movePhoto = (id: number, direction: -1 | 1) => {
+    if (batchBusyRef.current) return;
+    setPhotos((current) => {
+      const index = current.findIndex((photo) => photo.id === id);
+      const target = index + direction;
+      if (index < 0 || target < 0 || target >= current.length) return current;
+      const next = [...current];
+      [next[index], next[target]] = [next[target], next[index]];
+      return next;
+    });
+  };
+
+  const removePhoto = (id: number) => {
+    if (batchBusyRef.current) return;
+    const removed = photos.find((photo) => photo.id === id);
+    setPhotos((current) => current.filter((photo) => photo.id !== id));
+    if (removed?.image?.id === image?.id) {
+      setImage(photos.find((photo) => photo.id !== id && photo.image)?.image ?? null);
       setPreview(null);
       setPreviewSettingsKey("");
-    } catch (error) {
-      setActionError(`Could not load this photo in the Print Agent. ${messageOf(error)}`);
     }
   };
 
@@ -315,19 +378,98 @@ export function PrintStudio() {
     !!settings.mediaTypeId &&
     !!settings.qualityId &&
     !!settings.colorOwner &&
+    !batchBusy &&
+    photos.some((photo) => photo.status === "ready") &&
     currentPreview;
 
-  const printPhoto = async () => {
-    if (!api || !image || !settings || !canPrint) return;
+  const runBatch = async (photoIds: number[]) => {
+    if (!api || !settings || !image || !currentPreview || batchBusyRef.current) return;
+    batchBusyRef.current = true;
+    setBatchBusy(true);
+    setBatchPaused(false);
     setActionError("");
     try {
-      const created = await api.createPrintJob(image.id, settings);
-      setJob(created);
-      if (created.status === "completed" || created.status === "failed" || created.status === "cancelled") {
-        setRecentJobs(await api.listPrintLogs());
+      for (const id of photoIds) {
+        let photo = photos.find((item) => item.id === id);
+        if (!photo) continue;
+        try {
+          if (!photo.image) {
+            setPhotos((current) => current.map((item) =>
+              item.id === id ? { ...item, status: "uploading", error: "" } : item
+            ));
+            const uploaded = await api.uploadImage(photo.file);
+            photo = { ...photo, image: uploaded };
+            setPhotos((current) => current.map((item) =>
+              item.id === id ? { ...item, image: uploaded, status: "queued", error: "" } : item
+            ));
+          } else {
+            setPhotos((current) => current.map((item) =>
+              item.id === id ? { ...item, status: "queued", error: "" } : item
+            ));
+          }
+          const created = await api.createPrintJob(photo.image!.id, settings);
+          setJob(created);
+          let latest = created;
+          while (latest.status === "queued" || latest.status === "printing") {
+            setPhotos((current) => current.map((item) =>
+              item.id === id ? { ...item, status: "printing" } : item
+            ));
+            await new Promise((resolve) => window.setTimeout(resolve, 1000));
+            latest = await api.getPrintJob(created.id);
+            setJob(latest);
+          }
+          if (latest.status !== "completed") {
+            throw new Error(latest.errorMessage ?? `The print job ${latest.status}.`);
+          }
+          setPhotos((current) => current.map((item) =>
+            item.id === id ? { ...item, status: "completed", error: "" } : item
+          ));
+        } catch (error) {
+          setPhotos((current) => current.map((item) =>
+            item.id === id ? { ...item, status: "failed", error: messageOf(error) } : item
+          ));
+          setBatchPaused(true);
+          break;
+        }
       }
+      void api.listPrintLogs().then(setRecentJobs).catch(() => undefined);
+    } finally {
+      batchBusyRef.current = false;
+      setBatchBusy(false);
+    }
+  };
+
+  const retryPhoto = async (id: number) => {
+    const photo = photos.find((item) => item.id === id);
+    if (!api || !photo || batchBusyRef.current) return;
+    if (photo.image) {
+      if (image?.id !== photo.image.id || !currentPreview) {
+        setImage(photo.image);
+        setPreview(null);
+        setPreviewSettingsKey("");
+        return;
+      }
+      await runBatch([id]);
+      return;
+    }
+
+    batchBusyRef.current = true;
+    setBatchBusy(true);
+    try {
+      const uploaded = await api.uploadImage(photo.file);
+      setPhotos((current) => current.map((item) =>
+        item.id === id ? { ...item, image: uploaded, status: "ready", error: "" } : item
+      ));
+      setImage(uploaded);
+      setPreview(null);
+      setPreviewSettingsKey("");
     } catch (error) {
-      setActionError(`Print job could not be started. ${messageOf(error)}`);
+      setPhotos((current) => current.map((item) =>
+        item.id === id ? { ...item, status: "failed", error: messageOf(error) } : item
+      ));
+    } finally {
+      batchBusyRef.current = false;
+      setBatchBusy(false);
     }
   };
 
@@ -412,6 +554,7 @@ export function PrintStudio() {
             type="button"
             className="secondary print-connection-action"
             onClick={disconnect}
+            disabled={batchBusy}
           >
             Disconnect
           </button>
@@ -431,13 +574,14 @@ export function PrintStudio() {
               ref={photoFileRef}
               type="file"
               className="input-hidden"
-              aria-label="Choose a photo file"
+              aria-label="Choose photos"
               accept=".jpg,.jpeg,.png,.tif,.tiff,image/jpeg,image/png,image/tiff"
+              multiple
               tabIndex={-1}
-              disabled={disconnected}
+              disabled={disconnected || batchBusy}
               onChange={(event) => {
-                const selected = event.currentTarget.files?.[0];
-                if (selected) void choosePhoto(selected);
+                const selected = event.currentTarget.files;
+                if (selected) void choosePhotos(selected);
                 event.currentTarget.value = "";
               }}
             />
@@ -445,12 +589,93 @@ export function PrintStudio() {
               type="button"
               className="secondary small-button"
               onClick={() => photoFileRef.current?.click()}
-              disabled={disconnected}
+              disabled={disconnected || batchBusy}
             >
               <Upload size={15} aria-hidden />
-              Choose photo
+              Choose photos
             </button>
           </div>
+          {photos.length > 0 && (
+            <section className="print-batch" aria-label="Selected photos">
+              <h3>Photos · one per page</h3>
+              <ol>
+                {photos.map((photo, index) => (
+                  <li key={photo.id}>
+                    <button
+                      type="button"
+                      className="print-batch-photo"
+                      onClick={() => photo.image && setImage(photo.image)}
+                      disabled={!photo.image || batchBusy}
+                    >
+                      {index + 1}. {photo.file.name}
+                    </button>
+                    <span className={`print-batch-status is-${photo.status}`} role="status">
+                      {photo.status}
+                    </span>
+                    {photo.error && <p className="print-error">{photo.error}</p>}
+                    <div className="print-batch-actions">
+                      <button
+                        type="button"
+                        className="secondary small-button"
+                        aria-label={`Move ${photo.file.name} up`}
+                        onClick={() => movePhoto(photo.id, -1)}
+                        disabled={batchBusy || index === 0}
+                      >
+                        Move up
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary small-button"
+                        aria-label={`Move ${photo.file.name} down`}
+                        onClick={() => movePhoto(photo.id, 1)}
+                        disabled={batchBusy || index === photos.length - 1}
+                      >
+                        Move down
+                      </button>
+                      {photo.status === "failed" && (
+                        <button
+                          type="button"
+                          className="secondary small-button"
+                          onClick={() => void retryPhoto(photo.id)}
+                          disabled={batchBusy}
+                        >
+                          Retry {photo.file.name}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="secondary small-button"
+                        aria-label={`Remove ${photo.file.name}`}
+                        onClick={() => removePhoto(photo.id)}
+                        disabled={batchBusy}
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  </li>
+                ))}
+              </ol>
+              {batchPaused && photos.some((photo) => photo.status === "ready") && (
+                <div className="print-batch-choice" role="group" aria-label="After print failure">
+                  <p role="status">A photo failed. Choose what to do with the remaining photos.</p>
+                  <button
+                    type="button"
+                    className="secondary small-button"
+                    onClick={() => void runBatch(photos.filter((photo) => photo.status === "ready").map((photo) => photo.id))}
+                  >
+                    Continue remaining photos
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary small-button"
+                    onClick={() => setBatchPaused(false)}
+                  >
+                    Stop remaining photos
+                  </button>
+                </div>
+              )}
+            </section>
+          )}
           <div className={`print-paper-stage${softProof ? " is-soft-proof" : ""}`}>
           <div
             className="print-paper"
@@ -713,9 +938,14 @@ export function PrintStudio() {
           {preview?.warnings.map((warning) => (
             <p className="print-muted-copy" key={warning}>{warning}</p>
           ))}
-          <button type="button" className="primary print-submit" onClick={() => void printPhoto()} disabled={!canPrint}>
+          <button
+            type="button"
+            className="primary print-submit"
+            onClick={() => void runBatch(photos.filter((photo) => photo.status === "ready").map((photo) => photo.id))}
+            disabled={!canPrint}
+          >
             <Printer size={16} aria-hidden />
-            Print photo
+            Print photos one per page
           </button>
           {!canPrint && (
             <p className="print-muted-copy">
