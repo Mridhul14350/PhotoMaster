@@ -1,4 +1,4 @@
-export type PrintOption = { id: string; label: string };
+export type PrintOption = { id: string; label: string; semanticLabel?: string | null };
 
 export type ImageMetadata = {
   id: string;

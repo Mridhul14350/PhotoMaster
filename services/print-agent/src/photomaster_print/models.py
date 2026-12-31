@@ -74,6 +74,7 @@ class ImageMetadata(JsonModel):
 class PrintOption(JsonModel):
     id: str
     label: str
+    semantic_label: str | None = None
 
 
 @dataclass

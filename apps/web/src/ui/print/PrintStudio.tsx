@@ -648,7 +648,9 @@ export function PrintStudio() {
                   aria-label="Quality"
                 >
                   {capabilities?.qualityLevels.map((option) => (
-                    <option key={option.id} value={option.id}>{option.label}</option>
+                    <option key={option.id} value={option.id}>
+                      {option.semanticLabel ?? option.label}
+                    </option>
                   ))}
                 </select>
               </label>

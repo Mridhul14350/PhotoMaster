@@ -159,6 +159,7 @@ class FakeWin32Con:
     DC_PAPERS = 2
     DC_PAPERSIZE = 3
     DC_ENUMRESOLUTIONS = 13
+    DC_QUALITY = 8
     DC_PAPERNAMES = 16
     DC_MEDIATYPENAMES = 34
     DC_MEDIATYPES = 35
@@ -171,6 +172,7 @@ class FakeWin32Print:
     def __init__(self):
         self.paper_sizes = [(1016, 1524), (0, 0)]
         self.resolutions = [(300, 300), (600, 600)]
+        self.quality_levels = []
         self.record = {
             "pPrinterName": "Photo Printer",
             "pPortName": "USB001",
@@ -197,6 +199,7 @@ class FakeWin32Print:
             FakeWin32Con.DC_MEDIATYPES: [1, 2],
             FakeWin32Con.DC_MEDIATYPENAMES: ["Photo", "Glossy"],
             FakeWin32Con.DC_ENUMRESOLUTIONS: self.resolutions,
+            FakeWin32Con.DC_QUALITY: self.quality_levels,
         }.get(capability, [])
 
 
@@ -296,12 +299,24 @@ class WindowsPrinterAdapterTests(unittest.TestCase):
             {"xdpi": 600, "ydpi": 600},
             {"xdpi": 1200, "ydpi": 1200},
         )
-
         self.assertEqual(
             self.adapter.get_capabilities("Photo Printer").quality_levels,
             [
                 PrintOption("resolution:600x600", "600 × 600 dpi"),
                 PrintOption("resolution:1200x1200", "1200 × 1200 dpi"),
+            ],
+        )
+
+    def test_standard_high_are_only_labeled_when_reported(self):
+        self.api.quality_levels = [-3, -4, 600]
+        self.api.resolutions = []
+
+        self.assertEqual(
+            self.adapter.get_capabilities("Photo Printer").quality_levels,
+            [
+                PrintOption("-3", "-3", "Standard"),
+                PrintOption("-4", "-4", "High Quality"),
+                PrintOption("600", "600"),
             ],
         )
 

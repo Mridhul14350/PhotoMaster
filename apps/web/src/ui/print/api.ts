@@ -84,7 +84,10 @@ function isStringArray(value: unknown): value is string[] {
 }
 
 function isPrintOption(value: unknown): boolean {
-  return isRecord(value) && isString(value.id) && isString(value.label);
+  return isRecord(value) &&
+    isString(value.id) &&
+    isString(value.label) &&
+    (value.semanticLabel === undefined || isNullableString(value.semanticLabel));
 }
 
 function isImageMetadata(value: unknown): value is ImageMetadata {

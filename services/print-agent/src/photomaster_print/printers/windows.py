@@ -245,6 +245,13 @@ class WindowsPrinterAdapter(PrinterAdapter):
             capability("DC_MEDIATYPENAMES"),
         )
         quality_levels = self._options(capability("DC_QUALITY"), [])
+        for option in quality_levels:
+            semantic_label = {
+                "-3": "Standard",
+                "-4": "High Quality",
+            }.get(option.id)
+            if semantic_label is not None:
+                option.semantic_label = semantic_label
         for resolution in capability("DC_ENUMRESOLUTIONS"):
             if isinstance(resolution, dict):
                 x_dpi = resolution.get("xdpi")

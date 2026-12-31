@@ -86,7 +86,10 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
         body: JSON.stringify({
           paperSizes: [{ id: "4x6", label: "4 × 6 in" }],
           mediaTypes: [{ id: "matte", label: "Matte" }],
-          qualityLevels: [{ id: "high", label: "High" }],
+          qualityLevels: [
+            { id: "high", label: "Driver quality -4", semanticLabel: "High Quality" },
+            { id: "custom", label: "Driver custom quality" },
+          ],
           supportsBorderless: false,
           colorOwners: ["app", "driver"],
         }),
@@ -187,6 +190,19 @@ async function connectWithConfiguredAgent(page: Page) {
   await page.getByRole("button", { name: "Connect" }).click();
   await expect(page.getByRole("status")).toContainText("Connected to the local Print Agent");
 }
+
+test("quality uses semantic labels only when the driver reports them", async ({ page }) => {
+  await page.goto("/print-studio/");
+  await fakeLoopback(page);
+  await connectWithConfiguredAgent(page);
+
+  const quality = page.getByLabel("Quality");
+  await expect(quality.getByRole("option", { name: "High Quality" })).toHaveAttribute("value", "high");
+  await expect(quality.getByRole("option", { name: "Driver custom quality" })).toHaveAttribute(
+    "value",
+    "custom",
+  );
+});
 
 test("header opens the public Print Studio and marks the current page", async ({ page }) => {
   await page.goto("/");
