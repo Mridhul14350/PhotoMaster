@@ -2,8 +2,8 @@
 
 import json
 import math
-import time
 from typing import Any
+from urllib.parse import unquote
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse
@@ -11,13 +11,13 @@ from starlette.concurrency import run_in_threadpool
 
 from ..application import AgentApplication
 from ..errors import AgentError
+from ..images import MAX_FILE_BYTES
 from ..models import (
     ColorOwner,
     FitMode,
     PrintSettings,
     RenderingIntent,
 )
-from ..security import HandoffStore
 
 
 def _error(code: str, message: str, status: int) -> JSONResponse:
@@ -104,32 +104,48 @@ def _parse_settings(value: Any) -> PrintSettings:
     )
 
 
-def create_router(application: AgentApplication, handoffs: HandoffStore) -> APIRouter:
+def create_router(application: AgentApplication) -> APIRouter:
     router = APIRouter()
-
-    @router.post("/api/session/exchange")
-    async def exchange(request: Request) -> JSONResponse:
-        payload = _object(await _json_body(request), "The handoff request is invalid.")
-        if set(payload) != {"handoff"} or not isinstance(payload["handoff"], str):
-            raise AgentError("INVALID_REQUEST_BODY", "The handoff request is invalid.", 400)
-        response = await run_in_threadpool(
-            handoffs.exchange,
-            payload["handoff"],
-            request.headers.get("origin", ""),
-            time.time(),
-        )
-        return JSONResponse(response.to_dict())
 
     @router.get("/api/health")
     async def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    @router.post("/api/dialogs/open-image")
-    async def open_image() -> Response:
-        path = await run_in_threadpool(application.file_dialog.open_image)
-        if path is None:
-            return Response(status_code=204)
-        metadata = await run_in_threadpool(application.images.open_image, path)
+    @router.post("/api/images")
+    async def upload_image(request: Request) -> JSONResponse:
+        if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/octet-stream":
+            raise AgentError(
+                "INVALID_IMAGE_UPLOAD",
+                "The photo upload must use application/octet-stream.",
+                400,
+            )
+        encoded_name = request.headers.get("x-photo-filename")
+        if not encoded_name:
+            raise AgentError("INVALID_IMAGE_UPLOAD", "A photo filename is required.", 400)
+        try:
+            file_name = unquote(encoded_name, errors="strict")
+        except UnicodeDecodeError:
+            raise AgentError("INVALID_IMAGE_UPLOAD", "The photo filename is invalid.", 400) from None
+        content_length = request.headers.get("content-length")
+        if content_length is not None:
+            try:
+                declared_length = int(content_length)
+            except ValueError:
+                raise AgentError("INVALID_IMAGE_UPLOAD", "The photo upload size is invalid.", 400) from None
+            if declared_length < 0:
+                raise AgentError("INVALID_IMAGE_UPLOAD", "The photo upload size is invalid.", 400)
+            if declared_length > MAX_FILE_BYTES:
+                raise AgentError(
+                    "IMAGE_TOO_LARGE",
+                    "The selected image exceeds the file size limit.",
+                    413,
+                )
+        content = await request.body()
+        metadata = await run_in_threadpool(
+            application.images.open_uploaded_image,
+            file_name,
+            content,
+        )
         return JSONResponse({"id": metadata.id})
 
     @router.get("/api/images/{image_id:path}")

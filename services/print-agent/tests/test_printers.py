@@ -169,6 +169,8 @@ class FakeWin32Print:
     PRINTER_ENUM_CONNECTIONS = 4
 
     def __init__(self):
+        self.paper_sizes = [(1016, 1524), (0, 0)]
+        self.resolutions = [(300, 300), (600, 600)]
         self.record = {
             "pPrinterName": "Photo Printer",
             "pPortName": "USB001",
@@ -191,10 +193,10 @@ class FakeWin32Print:
         return {
             FakeWin32Con.DC_PAPERS: [119, 120],
             FakeWin32Con.DC_PAPERNAMES: ["4 x 6", "Unknown size"],
-            FakeWin32Con.DC_PAPERSIZE: [(1016, 1524), (0, 0)],
+            FakeWin32Con.DC_PAPERSIZE: self.paper_sizes,
             FakeWin32Con.DC_MEDIATYPES: [1, 2],
             FakeWin32Con.DC_MEDIATYPENAMES: ["Photo", "Glossy"],
-            FakeWin32Con.DC_ENUMRESOLUTIONS: [(300, 300), (600, 600)],
+            FakeWin32Con.DC_ENUMRESOLUTIONS: self.resolutions,
         }.get(capability, [])
 
 
@@ -275,6 +277,58 @@ class WindowsPrinterAdapterTests(unittest.TestCase):
                 quality_id="resolution:300x300",
             ),
         )
+
+    def test_reads_driver_settings_from_pywin32_paper_size_coordinates(self):
+        self.api.paper_sizes = ({"x": 1016, "y": 1524}, {"x": 0, "y": 0})
+
+        self.assertEqual(
+            self.adapter.get_settings("Photo Printer"),
+            replace(
+                SETTINGS,
+                paper_size_id="119",
+                media_type_id="1",
+                quality_id="resolution:300x300",
+            ),
+        )
+
+    def test_reads_quality_options_from_pywin32_resolution_mappings(self):
+        self.api.resolutions = (
+            {"xdpi": 600, "ydpi": 600},
+            {"xdpi": 1200, "ydpi": 1200},
+        )
+
+        self.assertEqual(
+            self.adapter.get_capabilities("Photo Printer").quality_levels,
+            [
+                PrintOption("resolution:600x600", "600 × 600 dpi"),
+                PrintOption("resolution:1200x1200", "1200 × 1200 dpi"),
+            ],
+        )
+
+    def test_uses_the_driver_default_quality_when_resolution_enumeration_is_unavailable(self):
+        self.api.resolutions = []
+        self.api.record["pDevMode"].PrintQuality = -3
+        self.api.record["pDevMode"].YResolution = 0
+
+        capabilities = self.adapter.get_capabilities("Photo Printer")
+        settings = self.adapter.get_settings("Photo Printer")
+
+        self.assertEqual(capabilities.quality_levels, [PrintOption("-3", "Driver default")])
+        self.assertEqual(settings.quality_id, "-3")
+
+    def test_uses_the_driver_default_resolution_when_enumeration_is_unavailable(self):
+        self.api.resolutions = []
+        self.api.record["pDevMode"].PrintQuality = 300
+        self.api.record["pDevMode"].YResolution = 600
+
+        capabilities = self.adapter.get_capabilities("Photo Printer")
+        settings = self.adapter.get_settings("Photo Printer")
+
+        self.assertEqual(
+            capabilities.quality_levels,
+            [PrintOption("resolution:300x600", "300 × 600 dpi")],
+        )
+        self.assertEqual(settings.quality_id, "resolution:300x600")
 
     def test_rejects_an_uninstalled_printer(self):
         with self.assertRaises(AgentError) as raised:

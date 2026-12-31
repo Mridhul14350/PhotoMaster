@@ -2,7 +2,8 @@ import { expect, test, type Page, type Route } from "@playwright/test";
 
 const PORT = 43871;
 const API = `http://127.0.0.1:${PORT}`;
-const TOKEN = "synthetic-session-token";
+const TOKEN = "synthetic-connection-token-with-at-least-32-characters";
+const STORAGE_KEY = "photomaster.printAgentConnection.v1";
 const PREVIEW =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='32'%3E%3Crect width='24' height='32' fill='%23c76d4b'/%3E%3Ccircle cx='12' cy='11' r='6' fill='%23f1c8a9'/%3E%3Cpath d='M3 32a9 9 0 0118 0' fill='%23446550'/%3E%3C/svg%3E";
 const SETTINGS = {
@@ -20,12 +21,12 @@ const SETTINGS = {
 } as const;
 
 type FakeOptions = {
-  failExchanges?: number;
+  failRequests?: number;
   previewDelayMs?: number;
 };
 
 async function fakeLoopback(page: Page, options: FakeOptions = {}) {
-  let failuresLeft = options.failExchanges ?? 0;
+  let failuresLeft = options.failRequests ?? 0;
   const requests: { url: string; method: string; headers: Record<string, string>; body: string }[] = [];
 
   await page.route(`${API}/**`, async (route: Route) => {
@@ -39,35 +40,34 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
     const cors = {
       "access-control-allow-origin": "*",
       "access-control-allow-methods": "GET, POST, PUT, OPTIONS",
-      "access-control-allow-headers": "content-type, x-session-token",
+      "access-control-allow-headers": "content-type, authorization, x-photo-filename",
     };
     if (method === "OPTIONS") {
       await route.fulfill({ status: 204, headers: cors });
       return;
     }
 
-    if (url.pathname === "/api/session/exchange" && method === "POST") {
-      if (failuresLeft > 0) {
-        failuresLeft--;
-        await route.fulfill({
-          status: 403,
-          headers: cors,
-          contentType: "application/json",
-          body: JSON.stringify({ error: { code: "HANDOFF_REJECTED", message: "The local handoff was rejected." } }),
-        });
-      } else {
-        await route.fulfill({
-          status: 200,
-          headers: cors,
-          contentType: "application/json",
-          body: JSON.stringify({ sessionToken: TOKEN, expiresAt: "2099-01-01T00:00:00Z" }),
-        });
-      }
+    if (headers.authorization !== `Bearer ${TOKEN}`) {
+      await route.fulfill({
+        status: 401,
+        headers: cors,
+        contentType: "application/json",
+        body: JSON.stringify({
+          error: { code: "CONNECTION_TOKEN_INVALID", message: "The connection token is invalid." },
+        }),
+      });
       return;
     }
-
-    if (headers["x-session-token"] !== TOKEN) {
-      await route.fulfill({ status: 401, headers: cors, contentType: "application/json", body: "{}" });
+    if (failuresLeft > 0) {
+      failuresLeft--;
+      await route.fulfill({
+        status: 503,
+        headers: cors,
+        contentType: "application/json",
+        body: JSON.stringify({
+          error: { code: "AGENT_BUSY", message: "The local Print Agent is busy." },
+        }),
+      });
       return;
     }
 
@@ -92,18 +92,33 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
         }),
       });
     } else if (url.pathname.endsWith("/settings")) {
-      await route.fulfill({ status: 200, headers: cors, contentType: "application/json", body: JSON.stringify(SETTINGS) });
+      await route.fulfill({
+        status: 200,
+        headers: cors,
+        contentType: "application/json",
+        body: JSON.stringify(SETTINGS),
+      });
     } else if (url.pathname === "/api/profiles") {
       await route.fulfill({
         status: 200,
         headers: cors,
         contentType: "application/json",
-        body: JSON.stringify([{ id: "profile-1", name: "Synthetic matte profile", printerName: "Synthetic Printer", paperName: "Matte" }]),
+        body: JSON.stringify([{
+          id: "profile-1",
+          name: "Synthetic matte profile",
+          printerName: "Synthetic Printer",
+          paperName: "Matte",
+        }]),
       });
     } else if (url.pathname === "/api/presets" || url.pathname === "/api/logs/prints") {
       await route.fulfill({ status: 200, headers: cors, contentType: "application/json", body: "[]" });
-    } else if (url.pathname === "/api/dialogs/open-image" && method === "POST") {
-      await route.fulfill({ status: 200, headers: cors, contentType: "application/json", body: JSON.stringify({ id: "synthetic-image" }) });
+    } else if (url.pathname === "/api/images" && method === "POST") {
+      await route.fulfill({
+        status: 200,
+        headers: cors,
+        contentType: "application/json",
+        body: JSON.stringify({ id: "synthetic-image" }),
+      });
     } else if (url.pathname === "/api/images/synthetic-image") {
       await route.fulfill({
         status: 200,
@@ -120,7 +135,9 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
         }),
       });
     } else if (url.pathname.endsWith("/preview") && method === "POST") {
-      if (options.previewDelayMs) await new Promise((resolve) => setTimeout(resolve, options.previewDelayMs));
+      if (options.previewDelayMs) {
+        await new Promise((resolve) => setTimeout(resolve, options.previewDelayMs));
+      }
       await route.fulfill({
         status: 200,
         headers: cors,
@@ -130,7 +147,7 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
           ppi: 180,
           gamutWarnings: ["Synthetic patterned gamut warning"],
           warnings: [],
-          settingsRevision: JSON.parse(body).fitMode,
+          settingsRevision: JSON.parse(body).settings.fitMode,
         }),
       });
     } else if (url.pathname === "/api/print/jobs" && method === "POST") {
@@ -138,14 +155,24 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
         status: 200,
         headers: cors,
         contentType: "application/json",
-        body: JSON.stringify({ id: "synthetic-job", status: "completed", progressPercent: 100, canCancel: false }),
+        body: JSON.stringify({
+          id: "synthetic-job",
+          status: "completed",
+          progressPercent: 100,
+          canCancel: false,
+        }),
       });
     } else if (url.pathname === "/api/print/jobs/synthetic-job") {
       await route.fulfill({
         status: 200,
         headers: cors,
         contentType: "application/json",
-        body: JSON.stringify({ id: "synthetic-job", status: "completed", progressPercent: 100, canCancel: false }),
+        body: JSON.stringify({
+          id: "synthetic-job",
+          status: "completed",
+          progressPercent: 100,
+          canCancel: false,
+        }),
       });
     } else {
       await route.fulfill({ status: 404, headers: cors, contentType: "application/json", body: "{}" });
@@ -154,8 +181,11 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
   return requests;
 }
 
-async function openWithHandoff(page: Page, handoff = "synthetic-ticket") {
-  await page.goto(`/print-studio/#port=${PORT}&handoff=${handoff}`);
+async function connectWithConfiguredAgent(page: Page) {
+  await page.getByLabel("Print Agent API URL").fill(API);
+  await page.getByLabel("Connection token").fill(TOKEN);
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(page.getByRole("status")).toContainText("Connected to the local Print Agent");
 }
 
 test("header opens the public Print Studio and marks the current page", async ({ page }) => {
@@ -169,75 +199,161 @@ test("header opens the public Print Studio and marks the current page", async ({
   );
 });
 
-test("Print Studio starts disconnected and never uses browser printing", async ({ page }) => {
-  await page.addInitScript(() => {
-    (window as Window & { __browserPrintCalls?: number }).__browserPrintCalls = 0;
-    window.print = () => {
-      (window as Window & { __browserPrintCalls?: number }).__browserPrintCalls!++;
-    };
-  });
+test("Print Studio starts disconnected without opening a photo or making API requests", async ({ page }) => {
   const requests = await fakeLoopback(page);
   await page.goto("/print-studio/");
   await expect(page.getByRole("status")).toContainText(/not connected|disconnected/i);
+  await expect(page.getByRole("button", { name: "Connect" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Print photo" })).toBeDisabled();
-  await expect(page.getByRole("button", { name: "Open Print Agent" })).toBeVisible();
   expect(requests).toEqual([]);
-  expect(await page.evaluate(() => (window as Window & { __browserPrintCalls?: number }).__browserPrintCalls)).toBe(0);
 });
 
-test("valid agent handoff connects through mocked loopback API without sending a photo to the site", async ({ page }) => {
+test("configured loopback URL and token connect directly without opening a photo or queuing a job", async ({ page }) => {
   const requests = await fakeLoopback(page);
-  const sitePosts: string[] = [];
-  page.on("request", (request) => {
-    if (request.url().startsWith("http://127.0.0.1:4421/") && request.method() === "POST") {
-      sitePosts.push(request.url());
-    }
-  });
-  await openWithHandoff(page);
-  await expect(page.getByRole("status")).toContainText("Connected to the local Print Agent");
-  await expect.poll(() => page.evaluate(() => window.location.hash)).toBe("");
-  await expect(page).not.toHaveURL(/synthetic-ticket/);
-  await page.getByRole("button", { name: "Choose photo" }).click();
-  await expect(page.getByText("synthetic-photo.svg")).toBeVisible();
-  await expect(page.getByRole("img", { name: /print preview/i })).toBeVisible();
-  expect(sitePosts).toEqual([]);
-  expect(requests.some((request) => request.url === "/api/session/exchange" && request.headers["x-session-token"])).toBe(false);
-  expect(requests.filter((request) => request.url !== "/api/session/exchange").every((request) =>
-    request.headers["x-session-token"] === TOKEN)).toBe(true);
+  await page.goto("/print-studio/");
+  await connectWithConfiguredAgent(page);
+
+  expect(requests.some((request) => request.url === "/api/images")).toBe(false);
+  expect(requests.some((request) => request.url.startsWith("/api/print/jobs"))).toBe(false);
+  expect(requests.every((request) => request.headers.authorization === `Bearer ${TOKEN}`)).toBe(true);
+  expect(requests.some((request) => request.url.includes("/api/session/"))).toBe(false);
+  await expect(page.getByRole("button", { name: "Disconnect" })).toBeVisible();
+  await expect(page.locator("body")).not.toContainText(TOKEN);
+  expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem("photomaster.printAgentConnection.v1")!)))
+    .toEqual({ apiBaseUrl: API, connectionToken: TOKEN });
 });
 
-test("invalid handoff and local API failures remain disconnected and recoverable", async ({ page }) => {
-  const requests = await fakeLoopback(page, { failExchanges: 1 });
-  await page.goto(`/print-studio/#port=${PORT}&port=${PORT}&handoff=duplicate`);
-  await expect(page.getByRole("heading", { name: "Local Print Agent: disconnected" })).toBeVisible();
-  await expect.poll(() => page.evaluate(() => window.location.hash)).toBe("");
-  expect(requests).toEqual([]);
+test("same-tab refresh reconnects from session storage and Disconnect clears it", async ({ page }) => {
+  const requests = await fakeLoopback(page);
+  await page.goto("/print-studio/");
+  await connectWithConfiguredAgent(page);
+  const firstConnectionCalls = requests.length;
 
-  await openWithHandoff(page, "rejected-ticket");
-  await expect(page.getByRole("status")).toContainText(/rejected|could not connect|unavailable/i);
-  await expect(page.getByRole("button", { name: "Open Print Agent" })).toBeEnabled();
-
-  await page.clock.install();
-  await page.getByRole("button", { name: "Open Print Agent" }).click();
-  await expect(page.getByRole("heading", { name: "Local Print Agent: connecting" })).toBeVisible();
-  await page.clock.fastForward(30_000);
-  await expect(page.getByRole("status")).toContainText(/still waiting|not connected|disconnected/i);
-  await expect(page.getByRole("button", { name: "Open Print Agent" })).toBeEnabled();
-
-  await openWithHandoff(page, "valid-after-timeout");
+  await page.reload();
   await expect(page.getByRole("status")).toContainText("Connected to the local Print Agent");
-  expect(requests.filter((request) => request.url === "/api/session/exchange")).toHaveLength(2);
+  expect(requests.length).toBeGreaterThan(firstConnectionCalls);
+  expect(requests.slice(firstConnectionCalls).every((request) =>
+    request.headers.authorization === `Bearer ${TOKEN}`)).toBe(true);
+
+  const requestCount = requests.length;
+  await page.getByRole("button", { name: "Disconnect" }).click();
+  await expect(page.getByRole("status")).toContainText("The saved URL and token were cleared");
+  expect(await page.evaluate(() => sessionStorage.getItem("photomaster.printAgentConnection.v1"))).toBeNull();
+  expect(requests).toHaveLength(requestCount);
+
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Connect" })).toBeVisible();
+  expect(requests).toHaveLength(requestCount);
+});
+
+test("a failed connection keeps the saved details available for retry", async ({ page }) => {
+  const requests = await fakeLoopback(page, { failRequests: 1 });
+  await page.goto("/print-studio/");
+  await page.getByLabel("Print Agent API URL").fill(API);
+  await page.getByLabel("Connection token").fill(TOKEN);
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(page.getByRole("status")).toContainText("AGENT_BUSY");
+  await expect(page.getByLabel("Print Agent API URL")).toHaveValue(API);
+  await expect(page.getByLabel("Connection token")).toHaveValue(TOKEN);
+  await expect(page.getByRole("button", { name: "Retry connection" })).toBeVisible();
+  await expect(page.getByRole("status")).not.toContainText(TOKEN);
+  expect(await page.evaluate(() => sessionStorage.getItem("photomaster.printAgentConnection.v1")))
+    .toContain(TOKEN);
+
+  await page.getByRole("button", { name: "Retry connection" }).click();
+  await expect(page.getByRole("status")).toContainText("Connected to the local Print Agent");
+  expect(requests.length).toBeGreaterThan(1);
+});
+
+test("malformed saved state is visible and makes no connection request", async ({ page }) => {
+  await page.addInitScript((key) => sessionStorage.setItem(key, "{bad json"), STORAGE_KEY);
+  const requests = await fakeLoopback(page);
+  await page.goto("/print-studio/");
+  await expect(page.getByRole("status")).toContainText("SAVED_CONNECTION_INVALID");
+  await expect(page.getByRole("button", { name: "Connect" })).toBeVisible();
+  expect(requests).toEqual([]);
+});
+
+test("unavailable session storage shows an error instead of claiming refresh persistence", async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "sessionStorage", {
+      configurable: true,
+      get() {
+        throw new DOMException("Storage denied", "SecurityError");
+      },
+    });
+  });
+  const requests = await fakeLoopback(page);
+  await page.goto("/print-studio/");
+  await expect(page.getByRole("status")).toContainText("STORAGE_UNAVAILABLE");
+  await page.getByLabel("Print Agent API URL").fill(API);
+  await page.getByLabel("Connection token").fill(TOKEN);
+  await page.getByRole("button", { name: "Retry connection" }).click();
+  await expect(page.getByRole("status")).toContainText("STORAGE_UNAVAILABLE");
+  expect(requests).toEqual([]);
+});
+
+test("connection form is keyboard usable and fits a mobile viewport", async ({ page }) => {
+  const requests = await fakeLoopback(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/print-studio/");
+  await page.getByLabel("Print Agent API URL").fill(API);
+  const tokenInput = page.getByLabel("Connection token");
+  await tokenInput.fill(TOKEN);
+  await tokenInput.press("Enter");
+  await expect(page.getByRole("status")).toContainText("Connected to the local Print Agent");
+  const viewport = await page.evaluate(() => ({
+    width: document.documentElement.clientWidth,
+    scrollWidth: document.documentElement.scrollWidth,
+  }));
+  expect(viewport.scrollWidth).toBeLessThanOrEqual(viewport.width);
+  expect(requests.length).toBeGreaterThan(0);
+});
+
+test("clicking the skip link preserves its in-page anchor and connection status", async ({ page }) => {
+  await page.goto("/print-studio/");
+  const status = page.getByRole("status");
+  const initialStatus = await status.innerText();
+
+  await page.keyboard.press("Tab");
+  await expect(page.locator(".skip-link")).toBeFocused();
+  await page.locator(".skip-link").click();
+
+  await expect.poll(() => page.evaluate(() => window.location.hash)).toBe("#main");
+  await expect(status).toHaveText(initialStatus);
 });
 
 test("print readiness requires a current preview and supported settings", async ({ page }) => {
   const requests = await fakeLoopback(page, { previewDelayMs: 250 });
-  await openWithHandoff(page);
-  await expect(page.getByRole("status")).toContainText("Connected to the local Print Agent");
+  await page.goto("/print-studio/");
+  await connectWithConfiguredAgent(page);
   const printButton = page.getByRole("button", { name: "Print photo" });
   await expect(printButton).toBeDisabled();
+  const uploadRequestPromise = page.waitForRequest((request) =>
+    new URL(request.url()).pathname === "/api/images"
+  );
+  const fileChooserPromise = page.waitForEvent("filechooser");
   await page.getByRole("button", { name: "Choose photo" }).click();
+  const fileChooser = await fileChooserPromise;
+  await fileChooser.setFiles({
+    name: "synthetic-photo.jpg",
+    mimeType: "image/jpeg",
+    buffer: Buffer.from("synthetic image bytes"),
+  });
+  const uploadRequest = await uploadRequestPromise;
+  expect(uploadRequest.method()).toBe("POST");
+  expect(uploadRequest.headers()["x-photo-filename"]).toBe("synthetic-photo.jpg");
+  await expect(page.getByText("synthetic-photo.svg")).toBeVisible();
   await expect(page.getByText(/preview updating/i)).toBeVisible();
   await expect(printButton).toBeDisabled();
+  await expect(page.getByRole("img", { name: /print preview/i })).toBeVisible();
+  const initialPreviewPayload = JSON.parse(
+    requests.find((request) => request.url.endsWith("/preview"))?.body ?? "{}",
+  );
+  expect(initialPreviewPayload).toEqual({
+    settings: expect.objectContaining({ fitMode: "fit", paperSizeId: "4x6" }),
+    softProof: true,
+  });
   await expect(page.getByText(/below the 240 PPI guideline/i)).toBeVisible();
   await expect(page.getByRole("checkbox", { name: /borderless/i })).toBeDisabled();
   await expect(printButton).toBeEnabled();
@@ -246,25 +362,94 @@ test("print readiness requires a current preview and supported settings", async 
   await expect(page.getByText(/preview updating/i)).toBeVisible();
   await expect(printButton).toBeDisabled();
   await expect(printButton).toBeEnabled();
-  expect(requests.filter((request) => request.url.endsWith("/preview"))).toHaveLength(2);
+  const softProofOffRequest = page.waitForRequest((request) => {
+    if (!new URL(request.url()).pathname.endsWith("/preview")) return false;
+    return JSON.parse(request.postData() ?? "{}").softProof === false;
+  });
+  await page.getByRole("checkbox", { name: /soft proof/i }).uncheck();
+  await softProofOffRequest;
+  await expect(printButton).toBeDisabled();
+  await expect(printButton).toBeEnabled();
+
+  const previewPayloads = requests
+    .filter((request) => request.url.endsWith("/preview"))
+    .map((request) => JSON.parse(request.body));
+  expect(previewPayloads).toHaveLength(3);
+  expect(previewPayloads[1]).toEqual({
+    settings: expect.objectContaining({ fitMode: "fill", paperSizeId: "4x6" }),
+    softProof: true,
+  });
+  expect(previewPayloads[2]).toEqual({
+    settings: expect.objectContaining({ fitMode: "fill", paperSizeId: "4x6" }),
+    softProof: false,
+  });
 });
 
-test("Print Studio remains keyboard usable, responsive, and readable in dark mode", async ({ page }) => {
+test("paper orientation updates the preview and dimensions sent to print", async ({ page }) => {
+  const requests = await fakeLoopback(page);
+  await page.goto("/print-studio/");
+  await connectWithConfiguredAgent(page);
+
+  const fileChooserPromise = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: "Choose photo" }).click();
+  const fileChooser = await fileChooserPromise;
+  await fileChooser.setFiles({
+    name: "synthetic-photo.jpg",
+    mimeType: "image/jpeg",
+    buffer: Buffer.from("synthetic image bytes"),
+  });
+  await expect(page.getByRole("img", { name: /print preview/i })).toBeVisible();
+
+  const orientation = page.getByLabel("Paper orientation");
+  await expect(orientation).toHaveValue("portrait");
+  await expect(page.getByLabel("Width (mm)")).toHaveValue("101.6");
+  await expect(page.getByLabel("Height (mm)")).toHaveValue("152.4");
+
+  await orientation.selectOption("landscape");
+  await expect(page.getByLabel("Width (mm)")).toHaveValue("152.4");
+  await expect(page.getByLabel("Height (mm)")).toHaveValue("101.6");
+  await expect(orientation).toHaveValue("landscape");
+  await expect.poll(() => requests.filter((request) => request.url.endsWith("/preview")).length)
+    .toBe(2);
+  await expect(page.getByRole("img", { name: /print preview/i })).toBeVisible();
+
+  const previewSettings = JSON.parse(
+    requests.filter((request) => request.url.endsWith("/preview")).at(-1)?.body ?? "{}",
+  ).settings;
+  expect(previewSettings).toMatchObject({
+    widthMm: 152.4,
+    heightMm: 101.6,
+  });
+  const paperRatio = await page.locator(".print-paper").evaluate((paper) => {
+    const bounds = paper.getBoundingClientRect();
+    return bounds.width / bounds.height;
+  });
+  expect(paperRatio).toBeCloseTo(1.5, 1);
+
+  const printRequestPromise = page.waitForRequest((request) =>
+    new URL(request.url()).pathname === "/api/print/jobs" && request.method() === "POST"
+  );
+  await page.getByRole("button", { name: "Print photo" }).click();
+  const printRequest = await printRequestPromise;
+  expect(JSON.parse(printRequest.postData() ?? "{}").settings).toMatchObject({
+    widthMm: 152.4,
+    heightMm: 101.6,
+  });
+});
+
+test("Print Studio remains readable in dark mode at desktop and mobile widths", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/print-studio/");
-  await page.keyboard.press("Tab");
-  await expect(page.locator(".skip-link")).toBeFocused();
-  await expect(page.getByRole("button", { name: "Open Print Agent" })).toBeVisible();
   await page.locator(".icon-button").click();
   await expect.poll(() => page.locator("html").getAttribute("data-theme")).toBe("dark");
 
-  const viewport = await page.evaluate(() => ({
+  const mobile = await page.evaluate(() => ({
     width: document.documentElement.clientWidth,
     scrollWidth: document.documentElement.scrollWidth,
     background: getComputedStyle(document.documentElement).backgroundColor,
   }));
-  expect(viewport.scrollWidth).toBeLessThanOrEqual(viewport.width);
-  expect(viewport.background).not.toBe("rgba(0, 0, 0, 0)");
+  expect(mobile.scrollWidth).toBeLessThanOrEqual(mobile.width);
+  expect(mobile.background).not.toBe("rgba(0, 0, 0, 0)");
   await page.screenshot({ path: "test-results/print-studio-mobile-dark.png", fullPage: true });
 
   await page.setViewportSize({ width: 1280, height: 900 });

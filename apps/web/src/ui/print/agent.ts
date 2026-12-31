@@ -1,104 +1,103 @@
-import { SITE_URL } from "../../config.js";
-
-export interface PrintAgentHandoff {
-  port: number;
-  ticket: string;
-}
-
-export interface PrintAgentSession {
+export interface PrintAgentConnection {
   apiBaseUrl: string;
-  sessionToken: string;
-  expiresAt: string;
+  connectionToken: string;
 }
 
-const printStudioUrl = new URL("/print-studio/", SITE_URL).href;
+export const PRINT_AGENT_CONNECTION_STORAGE_KEY = "photomaster.printAgentConnection.v1";
 
-export function consumePrintAgentHandoff(
-  hash: string,
-  cleanUrl: string,
-  replaceUrl: (url: string) => void,
-): PrintAgentHandoff | null {
-  replaceUrl(cleanUrl);
-  if (!hash.startsWith("#")) return null;
-
-  const params = new URLSearchParams(hash.slice(1));
-  const keys = [...params.keys()];
-  if (
-    keys.length !== 2 ||
-    keys.some((key) => key !== "port" && key !== "handoff") ||
-    params.getAll("port").length !== 1 ||
-    params.getAll("handoff").length !== 1
+export class PrintAgentConnectionError extends Error {
+  constructor(
+    readonly code: "STORAGE_UNAVAILABLE" | "SAVED_CONNECTION_INVALID",
+    message: string,
+    options?: ErrorOptions,
   ) {
-    return null;
+    super(message, options);
+    this.name = "PrintAgentConnectionError";
   }
-
-  const portValue = params.get("port")!;
-  const ticket = params.get("handoff")!;
-  if (!/^\d+$/.test(portValue) || !ticket) return null;
-
-  const port = Number(portValue);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
-  return { port, ticket };
 }
 
-export function printAgentLaunchUrl(returnUrl: string): string {
-  if (returnUrl !== printStudioUrl) {
-    throw new TypeError("Print Agent launch requires the public Print Studio URL");
+export function normalizePrintAgentApiUrl(value: string): string {
+  if (typeof value !== "string") {
+    throw new TypeError("Enter a loopback API URL such as http://127.0.0.1:43123.");
   }
-  return `photomaster-print://connect?return=${encodeURIComponent(printStudioUrl)}`;
+  const match = /^http:\/\/127\.0\.0\.1:(\d+)\/?$/.exec(value.trim());
+  if (!match) {
+    throw new TypeError("Enter a loopback API URL such as http://127.0.0.1:43123.");
+  }
+
+  const port = Number(match[1]);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new TypeError("The Print Agent API URL must include a valid port.");
+  }
+  return `http://127.0.0.1:${port}`;
 }
 
-export async function exchangePrintAgentHandoff(
-  handoff: PrintAgentHandoff,
-  fetchImpl: typeof fetch = fetch,
-): Promise<PrintAgentSession> {
+function validateConnection(value: unknown): PrintAgentConnection {
   if (
-    !handoff ||
-    !Number.isInteger(handoff.port) ||
-    handoff.port < 1 ||
-    handoff.port > 65535 ||
-    typeof handoff.ticket !== "string" ||
-    !handoff.ticket
+    value === null ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    Object.keys(value).length !== 2 ||
+    !("apiBaseUrl" in value) ||
+    !("connectionToken" in value) ||
+    typeof value.apiBaseUrl !== "string" ||
+    typeof value.connectionToken !== "string" ||
+    value.connectionToken.length < 32 ||
+    Array.from(value.connectionToken).some((character) => {
+      const code = character.charCodeAt(0);
+      return code < 0x21 || code > 0x7e;
+    })
   ) {
-    throw new TypeError("Invalid Print Agent handoff");
-  }
-
-  const apiBaseUrl = `http://127.0.0.1:${handoff.port}`;
-  const response = await fetchImpl(`${apiBaseUrl}/api/session/exchange`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ handoff: handoff.ticket }),
-    credentials: "omit",
-    cache: "no-store",
-    redirect: "error",
-  });
-  if (response.status !== 200) {
-    throw new Error("Print Agent session exchange failed");
-  }
-
-  const body: unknown = await response.json();
-  if (
-    !body ||
-    typeof body !== "object" ||
-    Array.isArray(body) ||
-    Object.keys(body).length !== 2 ||
-    !("sessionToken" in body) ||
-    !("expiresAt" in body) ||
-    typeof body.sessionToken !== "string" ||
-    !body.sessionToken ||
-    typeof body.expiresAt !== "string" ||
-    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(body.expiresAt) ||
-    !Number.isFinite(Date.parse(body.expiresAt))
-  ) {
-    throw new Error("Print Agent returned an invalid session");
-  }
-  if (Date.parse(body.expiresAt) <= Date.now()) {
-    throw new Error("Print Agent returned an invalid session");
+    throw new TypeError("The saved Print Agent connection is invalid.");
   }
 
   return {
-    apiBaseUrl,
-    sessionToken: body.sessionToken,
-    expiresAt: body.expiresAt,
+    apiBaseUrl: normalizePrintAgentApiUrl(value.apiBaseUrl),
+    connectionToken: value.connectionToken,
   };
+}
+
+function storageFailure(cause: unknown): PrintAgentConnectionError {
+  return new PrintAgentConnectionError(
+    "STORAGE_UNAVAILABLE",
+    "This tab cannot access saved Print Agent connections.",
+    { cause },
+  );
+}
+
+export function readSavedPrintAgentConnection(storage: Storage): PrintAgentConnection | null {
+  let serialized: string | null;
+  try {
+    serialized = storage.getItem(PRINT_AGENT_CONNECTION_STORAGE_KEY);
+  } catch (cause) {
+    throw storageFailure(cause);
+  }
+  if (serialized === null) return null;
+
+  try {
+    return validateConnection(JSON.parse(serialized) as unknown);
+  } catch (cause) {
+    throw new PrintAgentConnectionError(
+      "SAVED_CONNECTION_INVALID",
+      "The saved Print Agent connection is invalid. Enter the URL and token again.",
+      { cause },
+    );
+  }
+}
+
+export function savePrintAgentConnection(storage: Storage, connection: PrintAgentConnection): void {
+  const validated = validateConnection(connection);
+  try {
+    storage.setItem(PRINT_AGENT_CONNECTION_STORAGE_KEY, JSON.stringify(validated));
+  } catch (cause) {
+    throw storageFailure(cause);
+  }
+}
+
+export function clearSavedPrintAgentConnection(storage: Storage): void {
+  try {
+    storage.removeItem(PRINT_AGENT_CONNECTION_STORAGE_KEY);
+  } catch (cause) {
+    throw storageFailure(cause);
+  }
 }

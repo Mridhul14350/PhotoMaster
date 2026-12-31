@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, Check, Printer, RefreshCw, Upload } from "lucide-react";
-import { SITE_URL } from "../../config.js";
 import { createPrintApi, PrintApiError, type PrintApi } from "./api.js";
 import {
-  consumePrintAgentHandoff,
-  exchangePrintAgentHandoff,
-  printAgentLaunchUrl,
+  clearSavedPrintAgentConnection,
+  normalizePrintAgentApiUrl,
+  PrintAgentConnectionError,
+  readSavedPrintAgentConnection,
+  savePrintAgentConnection,
+  type PrintAgentConnection,
 } from "./agent.js";
 import type {
   ImageMetadata,
@@ -21,17 +23,44 @@ import type {
 import "./print.css";
 
 type ConnectionState = "disconnected" | "connecting" | "connected" | "error";
+type PaperOrientation = "portrait" | "landscape";
 
-const launchReturnUrl = new URL("/print-studio/", SITE_URL).href;
-const settingsKey = (settings: PrintSettings) => JSON.stringify(settings);
+const previewKey = (settings: PrintSettings, softProof: boolean) =>
+  JSON.stringify({ settings, softProof });
+const paperOrientation = (settings: PrintSettings): PaperOrientation =>
+  settings.widthMm > settings.heightMm ? "landscape" : "portrait";
 
 function messageOf(error: unknown): string {
   if (error instanceof PrintApiError) return error.message;
   return error instanceof Error ? error.message : "The local Print Agent could not be reached.";
 }
 
+function connectionFailureCode(error: unknown): string {
+  if (error instanceof PrintApiError) {
+    if (error.code && /^[A-Z0-9_]{1,48}$/.test(error.code)) return error.code;
+    return error.status === null ? "LOCAL_API_UNAVAILABLE" : `HTTP_${error.status}`;
+  }
+  if (error instanceof PrintAgentConnectionError) return error.code;
+  if (error instanceof TypeError) return "INVALID_CONNECTION";
+  return "CONNECTION_FAILED";
+}
+
+function getSessionStorage(): Storage {
+  try {
+    return window.sessionStorage;
+  } catch (cause) {
+    throw new PrintAgentConnectionError(
+      "STORAGE_UNAVAILABLE",
+      "This tab cannot access saved Print Agent connections.",
+      { cause },
+    );
+  }
+}
+
 export function PrintStudio() {
   const [connection, setConnection] = useState<ConnectionState>("disconnected");
+  const [apiBaseUrl, setApiBaseUrl] = useState("");
+  const [connectionToken, setConnectionToken] = useState("");
   const [connectionMessage, setConnectionMessage] = useState(
     "Print Agent not connected. Printing requires the PhotoMaster Print Agent on this Windows computer. Your photo stays on this device.",
   );
@@ -51,27 +80,20 @@ export function PrintStudio() {
   const [job, setJob] = useState<PrintJob | null>(null);
   const [actionError, setActionError] = useState("");
   const attemptId = useRef(0);
-  const launchTimer = useRef<number | null>(null);
+  const photoFileRef = useRef<HTMLInputElement>(null);
 
-  const clearLaunchTimer = useCallback(() => {
-    if (launchTimer.current !== null) {
-      window.clearTimeout(launchTimer.current);
-      launchTimer.current = null;
-    }
-  }, []);
-
-  const connectWithHandoff = useCallback(async (handoff: { port: number; ticket: string }) => {
+  const connectWithConnection = useCallback(async (connectionDetails: PrintAgentConnection) => {
     const attempt = ++attemptId.current;
-    clearLaunchTimer();
     setConnection("connecting");
     setConnectionMessage("Connecting to the local Print Agent…");
     setActionError("");
+    setApi(null);
+    let stage = "connection";
     try {
-      const session = await exchangePrintAgentHandoff(handoff);
-      if (attempt !== attemptId.current) return;
-      const client = createPrintApi(session);
+      const client = createPrintApi(connectionDetails);
       setApi(client);
 
+      stage = "loading printer data";
       const [availablePrinters, availableProfiles, availablePresets, logs] = await Promise.all([
         client.listPrinters(),
         client.listProfiles(),
@@ -87,6 +109,7 @@ export function PrintStudio() {
       const selectedPrinter =
         availablePrinters.find((printer) => printer.isDefault) ?? availablePrinters[0];
       if (selectedPrinter) {
+        stage = "loading printer settings";
         const [availableCapabilities, printerSettings] = await Promise.all([
           client.getPrinterCapabilities(selectedPrinter.name),
           client.getPrinterSettings(selectedPrinter.name),
@@ -108,44 +131,42 @@ export function PrintStudio() {
       if (attempt !== attemptId.current) return;
       setApi(null);
       setConnection("error");
-      setConnectionMessage(`Could not connect to the local Print Agent. ${messageOf(error)} Try again when the agent is available.`);
+      setConnectionMessage(
+        `Could not connect to the local Print Agent. [${stage}: ${connectionFailureCode(error)}] Check the URL and token, then try again.`,
+      );
     }
-  }, [clearLaunchTimer]);
+  }, []);
 
   useEffect(() => {
-    const onHash = () => {
-      const hash = window.location.hash;
-      if (!hash) return;
-      const cleanUrl = `${window.location.pathname}${window.location.search}`;
-      const handoff = consumePrintAgentHandoff(hash, cleanUrl, (url) => {
-        window.history.replaceState(window.history.state, "", url);
-      });
-      if (!handoff) {
-        ++attemptId.current;
-        clearLaunchTimer();
-        setConnection("disconnected");
-        setConnectionMessage("The Print Agent handoff is invalid or expired. Open the agent again to start a fresh connection.");
-        return;
-      }
-      void connectWithHandoff(handoff);
-    };
+    let savedConnection: PrintAgentConnection | null;
+    try {
+      savedConnection = readSavedPrintAgentConnection(getSessionStorage());
+    } catch (error) {
+      setConnection("error");
+      setConnectionMessage(
+        `Could not restore the saved Print Agent connection. [${connectionFailureCode(error)}] Enter the URL and token again.`,
+      );
+      return;
+    }
 
-    onHash();
-    window.addEventListener("hashchange", onHash);
+    if (savedConnection) {
+      setApiBaseUrl(savedConnection.apiBaseUrl);
+      setConnectionToken(savedConnection.connectionToken);
+      void connectWithConnection(savedConnection);
+    }
+
     return () => {
-      window.removeEventListener("hashchange", onHash);
       ++attemptId.current;
-      clearLaunchTimer();
     };
-  }, [clearLaunchTimer, connectWithHandoff]);
+  }, [connectWithConnection]);
 
   useEffect(() => {
     if (!api || !image || !settings) return;
     let active = true;
-    const signature = settingsKey(settings);
+    const signature = previewKey(settings, softProof);
     setPreviewPending(true);
     setPreviewError("");
-    void api.renderPreview(image.id, settings)
+    void api.renderPreview(image.id, settings, softProof)
       .then((result) => {
         if (!active) return;
         setPreview(result);
@@ -161,7 +182,7 @@ export function PrintStudio() {
     return () => {
       active = false;
     };
-  }, [api, image, settings]);
+  }, [api, image, settings, softProof]);
 
   useEffect(() => {
     if (!api || !job || (job.status !== "queued" && job.status !== "printing")) return;
@@ -181,41 +202,65 @@ export function PrintStudio() {
     };
   }, [api, job]);
 
-  const startConnection = () => {
-    const attempt = ++attemptId.current;
-    setConnection("connecting");
-    setConnectionMessage("Waiting for the Print Agent to open this page…");
-    setApi(null);
-    clearLaunchTimer();
-    launchTimer.current = window.setTimeout(() => {
-      if (attempt !== attemptId.current) return;
-      setConnection("disconnected");
+  const startConnection = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (connection === "connecting") return;
+    try {
+      const connectionDetails = {
+        apiBaseUrl: normalizePrintAgentApiUrl(apiBaseUrl),
+        connectionToken,
+      };
+      savePrintAgentConnection(getSessionStorage(), connectionDetails);
+      setApiBaseUrl(connectionDetails.apiBaseUrl);
+      void connectWithConnection(connectionDetails);
+    } catch (error) {
+      setApi(null);
+      setConnection("error");
       setConnectionMessage(
-        "Still waiting for the Print Agent. Check that it is installed, then try again; a later handoff can still connect.",
+        `Could not save the Print Agent connection. [${connectionFailureCode(error)}] Check the URL and token, then try again.`,
       );
-      launchTimer.current = null;
-    }, 30_000);
-
-    const launcher = document.createElement("a");
-    launcher.href = printAgentLaunchUrl(launchReturnUrl);
-    launcher.rel = "noreferrer";
-    launcher.hidden = true;
-    document.body.append(launcher);
-    launcher.click();
-    launcher.remove();
+    }
   };
 
-  const choosePhoto = async () => {
+  const disconnect = () => {
+    ++attemptId.current;
+    setApi(null);
+    try {
+      clearSavedPrintAgentConnection(getSessionStorage());
+    } catch (error) {
+      setConnection("error");
+      setConnectionMessage(
+        `Could not clear the saved Print Agent connection. [${connectionFailureCode(error)}]`,
+      );
+      return;
+    }
+
+    setApiBaseUrl("");
+    setConnectionToken("");
+    setConnection("disconnected");
+    setConnectionMessage("Print Agent disconnected. The saved URL and token were cleared from this tab.");
+    setPrinters([]);
+    setCapabilities(null);
+    setProfiles([]);
+    setPresets([]);
+    setRecentJobs([]);
+    setSettings(null);
+    setImage(null);
+    setPreview(null);
+    setPreviewSettingsKey("");
+    setJob(null);
+  };
+
+  const choosePhoto = async (file: File) => {
     if (!api) return;
     setActionError("");
     try {
-      const selected = await api.openImage();
-      if (!selected) return;
+      const selected = await api.uploadImage(file);
       setImage(selected);
       setPreview(null);
       setPreviewSettingsKey("");
     } catch (error) {
-      setActionError(`Could not open a photo from the Print Agent. ${messageOf(error)}`);
+      setActionError(`Could not load this photo in the Print Agent. ${messageOf(error)}`);
     }
   };
 
@@ -241,8 +286,23 @@ export function PrintStudio() {
     setSettings((current) => current ? { ...current, ...change } : current);
   };
 
+  const updateOrientation = (orientation: PaperOrientation) => {
+    setSettings((current) => {
+      if (!current || current.widthMm === current.heightMm) return current;
+      if (paperOrientation(current) === orientation) return current;
+      return {
+        ...current,
+        widthMm: current.heightMm,
+        heightMm: current.widthMm,
+      };
+    });
+  };
+
   const currentPreview =
-    !!preview && !!settings && !previewPending && previewSettingsKey === settingsKey(settings);
+    !!preview &&
+    !!settings &&
+    !previewPending &&
+    previewSettingsKey === previewKey(settings, softProof);
   const canPrint =
     connection === "connected" &&
     !!api &&
@@ -312,15 +372,48 @@ export function PrintStudio() {
             </p>
           )}
         </div>
-        {connection !== "connected" && (
+        {connection !== "connected" ? (
+          <form className="print-connection-form" onSubmit={startConnection}>
+            <label>
+              Print Agent API URL
+              <input
+                type="url"
+                name="print-agent-url"
+                autoComplete="url"
+                placeholder="http://127.0.0.1:43123"
+                value={apiBaseUrl}
+                onChange={(event) => setApiBaseUrl(event.currentTarget.value)}
+                disabled={connection === "connecting"}
+                required
+              />
+            </label>
+            <label>
+              Connection token
+              <input
+                type="password"
+                name="print-agent-token"
+                autoComplete="off"
+                value={connectionToken}
+                onChange={(event) => setConnectionToken(event.currentTarget.value)}
+                disabled={connection === "connecting"}
+                required
+              />
+            </label>
+            <button
+              type="submit"
+              className="primary print-connection-action"
+              disabled={connection === "connecting"}
+            >
+              {connection === "connecting" ? "Connecting…" : connection === "error" ? "Retry connection" : "Connect"}
+            </button>
+          </form>
+        ) : (
           <button
             type="button"
-            className="primary print-connection-action"
-            onClick={startConnection}
-            disabled={connection === "connecting"}
+            className="secondary print-connection-action"
+            onClick={disconnect}
           >
-            <Printer size={16} aria-hidden />
-            Open Print Agent
+            Disconnect
           </button>
         )}
       </section>
@@ -334,10 +427,24 @@ export function PrintStudio() {
               <p className="eyebrow">Review</p>
               <h2 id="print-preview-heading">Paper and photo preview</h2>
             </div>
+            <input
+              ref={photoFileRef}
+              type="file"
+              className="input-hidden"
+              aria-label="Choose a photo file"
+              accept=".jpg,.jpeg,.png,.tif,.tiff,image/jpeg,image/png,image/tiff"
+              tabIndex={-1}
+              disabled={disconnected}
+              onChange={(event) => {
+                const selected = event.currentTarget.files?.[0];
+                if (selected) void choosePhoto(selected);
+                event.currentTarget.value = "";
+              }}
+            />
             <button
               type="button"
               className="secondary small-button"
-              onClick={() => void choosePhoto()}
+              onClick={() => photoFileRef.current?.click()}
               disabled={disconnected}
             >
               <Upload size={15} aria-hidden />
@@ -345,7 +452,12 @@ export function PrintStudio() {
             </button>
           </div>
           <div className={`print-paper-stage${softProof ? " is-soft-proof" : ""}`}>
-            <div className="print-paper">
+          <div
+            className="print-paper"
+            style={{
+              aspectRatio: settings ? `${settings.widthMm} / ${settings.heightMm}` : "4 / 6",
+            }}
+          >
               {preview?.previewDataUrl && image ? (
                 <img src={preview.previewDataUrl} alt="Print preview of the selected photo" />
               ) : (
@@ -461,6 +573,23 @@ export function PrintStudio() {
                 </select>
               </label>
             </div>
+
+            <label className="print-field">
+              <span>Paper orientation</span>
+              <select
+                value={settings ? paperOrientation(settings) : "portrait"}
+                disabled={!settings || settings.widthMm === settings.heightMm}
+                onChange={(event) => {
+                  if (event.target.value === "portrait" || event.target.value === "landscape") {
+                    updateOrientation(event.target.value);
+                  }
+                }}
+                aria-label="Paper orientation"
+              >
+                <option value="portrait">Portrait</option>
+                <option value="landscape">Landscape</option>
+              </select>
+            </label>
 
             <div className="print-field-pair">
               <label className="print-field">

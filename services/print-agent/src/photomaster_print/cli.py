@@ -1,60 +1,55 @@
 """Command-line lifecycle for the local Print Agent."""
 
 import argparse
+import os
 import socket
 import sys
 import threading
-import time
-import webbrowser
 from dataclasses import dataclass
 from typing import Callable, TextIO
-from urllib.parse import urlencode
 
 from .application import AgentApplication
 from .errors import AgentError
-from .images import FileDialog, ImageStore
+from .images import ImageStore
 from .imaging.preview import PreviewRenderer
 from .jobs import JobService
 from .printers import PrinterService, WindowsPrinterAdapter
 from .printers.gdi import GDIPrintAdapter
-from .protocol import ProtocolError, RETURN_URL, parse_launch_uri, register_protocol, unregister_protocol
-from .security import HandoffStore
+from .protocol import DEV_ORIGIN, PRODUCTION_ORIGIN, ProtocolError, unregister_protocol
+from .security import ConnectionToken
 from .storage import StateStore
 
 
 _HOST = "127.0.0.1"
-_ALLOWED_ORIGIN = "https://photomaster.example"
+_TOKEN_ENV = "PHOTOMASTER_PRINT_TOKEN"
 
 
 @dataclass
 class CliDependencies:
-    runtime_factory: Callable | None = None
+    runtime_factory: Callable[[], AgentApplication] | None = None
     socket_factory: Callable | None = None
     server_factory: Callable | None = None
-    open_url: Callable[[str], bool] | None = None
     output: TextIO | None = None
     registry: object | None = None
     executable: str | None = None
 
 
-def _create_runtime() -> tuple[AgentApplication, HandoffStore]:
+def _create_runtime() -> AgentApplication:
     state_store = StateStore()
     images = ImageStore()
     printers = WindowsPrinterAdapter()
     printer_service = PrinterService(printers, state_store)
     jobs = JobService(images, printer_service, GDIPrintAdapter(), state_store)
-    application = AgentApplication(
+    return AgentApplication(
         state_store,
         printer_service,
         images,
         PreviewRenderer(images),
         jobs,
-        FileDialog(),
     )
-    return application, HandoffStore()
 
 
-def _create_server(application, host, port, jobs, handoffs, started_event):
+def _create_server(application, host, port, jobs, started_event):
     import uvicorn
 
     class AgentServer(uvicorn.Server):
@@ -68,7 +63,7 @@ def _create_server(application, host, port, jobs, handoffs, started_event):
             async def stop_listener():
                 await parent_shutdown(sockets=sockets)
 
-            await _shutdown_agent_services(jobs, handoffs, stop_listener)
+            await _shutdown_agent_services(jobs, stop_listener)
 
     config = uvicorn.Config(
         application,
@@ -80,15 +75,12 @@ def _create_server(application, host, port, jobs, handoffs, started_event):
     return AgentServer(config)
 
 
-async def _shutdown_agent_services(jobs, handoffs, stop_server):
-    """Drain jobs and invalidate handoffs before Uvicorn closes its listener."""
+async def _shutdown_agent_services(jobs, stop_server):
+    """Drain queued print work before Uvicorn closes its listener."""
     try:
         jobs.shutdown()
     finally:
-        try:
-            handoffs.invalidate()
-        finally:
-            await stop_server()
+        await stop_server()
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -96,36 +88,28 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "command",
         nargs="?",
-        choices=("serve", "install-protocol", "uninstall-protocol"),
+        choices=("serve", "uninstall-protocol"),
     )
-    parser.add_argument("--launch-uri", action="append")
+    parser.add_argument("--allow-dev-origin", action="store_true")
     return parser
 
 
 def main(argv: list[str] | None = None, *, dependencies: CliDependencies | None = None) -> int:
     deps = dependencies or CliDependencies()
     output = deps.output if deps.output is not None else sys.stdout
-    args = _parser().parse_args(argv)
-    if args.launch_uri is not None and len(args.launch_uri) != 1:
-        _parser().error("--launch-uri may be specified only once")
-    launch_uri = args.launch_uri[0] if args.launch_uri else None
-    if (args.command is None) == (launch_uri is None) or (
-        args.command is not None and launch_uri is not None
-    ):
-        _parser().error("choose one command or --launch-uri")
-
-    if args.command == "install-protocol":
-        try:
-            register_protocol(deps.registry, executable=deps.executable or sys.executable)
-        except ProtocolError as error:
-            print(str(error), file=output)
-            return 1
-        print("Registered photomaster-print for the current Windows user.", file=output)
-        return 0
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.command is None:
+        parser.error("choose a command")
+    if args.allow_dev_origin and args.command != "serve":
+        parser.error("--allow-dev-origin is supported only with serve")
 
     if args.command == "uninstall-protocol":
         try:
-            removed = unregister_protocol(deps.registry, executable=deps.executable or sys.executable)
+            removed = unregister_protocol(
+                deps.registry,
+                executable=deps.executable or sys.executable,
+            )
         except ProtocolError as error:
             print(str(error), file=output)
             return 1
@@ -137,28 +121,40 @@ def main(argv: list[str] | None = None, *, dependencies: CliDependencies | None 
         print(message, file=output)
         return 0
 
-    launch = None
-    if launch_uri is not None:
-        try:
-            launch = parse_launch_uri(launch_uri)
-        except ProtocolError:
-            print("The Print Agent launch URI is invalid.", file=output)
-            return 2
-
+    configured_token = os.environ.get(_TOKEN_ENV)
+    if configured_token is None:
+        print(
+            f"Set {_TOKEN_ENV} to a random token with at least 32 characters before starting.",
+            file=output,
+        )
+        return 2
     try:
-        application, handoffs = (deps.runtime_factory or _create_runtime)()
+        connection_token = ConnectionToken(configured_token)
+    except ValueError as error:
+        print(str(error), file=output)
+        return 2
+
+    allowed_origin = DEV_ORIGIN if args.allow_dev_origin else PRODUCTION_ORIGIN
+    try:
+        application = (deps.runtime_factory or _create_runtime)()
         from .api.app import create_app
 
-        api_app = create_app(application, handoffs, allowed_origin=_ALLOWED_ORIGIN)
-        port = _serve(
-            api_app,
-            application.jobs,
-            handoffs,
-            launch,
-            deps,
-            output,
+        api_app = create_app(
+            application,
+            connection_token,
+            allowed_origin=allowed_origin,
         )
-        return 0 if port is not None else 1
+        try:
+            port = _serve(
+                api_app,
+                application.jobs,
+                allowed_origin,
+                deps,
+                output,
+            )
+            return 0 if port is not None else 1
+        finally:
+            application.images.close()
     except AgentError as error:
         print(error.message, file=output)
         return 1
@@ -167,28 +163,33 @@ def main(argv: list[str] | None = None, *, dependencies: CliDependencies | None 
         return 1
 
 
-def _serve(api_app, jobs, handoffs, launch, deps, output) -> int | None:
+def _serve(api_app, jobs, allowed_origin, deps, output) -> int | None:
     socket_factory = deps.socket_factory or socket.socket
     server_factory = deps.server_factory or _create_server
-    open_url = deps.open_url or webbrowser.open
-    sock = socket_factory(socket.AF_INET, socket.SOCK_STREAM)
+    api_socket = socket_factory(socket.AF_INET, socket.SOCK_STREAM)
     server = None
     server_thread = None
     server_error: list[BaseException] = []
     started_event = threading.Event()
 
     try:
-        sock.bind((_HOST, 0))
-        sock.listen(socket.SOMAXCONN)
-        port = int(sock.getsockname()[1])
+        api_socket.bind((_HOST, 0))
+        api_socket.listen(socket.SOMAXCONN)
+        port = int(api_socket.getsockname()[1])
         if not 1 <= port <= 65535:
             raise RuntimeError("The operating system did not assign a valid port.")
 
-        server = server_factory(api_app, _HOST, port, jobs, handoffs, started_event)
+        server = server_factory(
+            api_app,
+            _HOST,
+            port,
+            jobs,
+            started_event,
+        )
 
         def run_server():
             try:
-                server.run(sockets=[sock])
+                server.run(sockets=[api_socket])
             except BaseException as error:
                 server_error.append(error)
             finally:
@@ -204,30 +205,22 @@ def _serve(api_app, jobs, handoffs, launch, deps, output) -> int | None:
         if server_error or not getattr(server, "started", False):
             raise RuntimeError("The local Print Agent server did not start.")
 
-        print(f"Print Agent listening on {_HOST}:{port}; allowed origin: {_ALLOWED_ORIGIN}", file=output)
-        if launch is not None:
-            handoff = handoffs.create(time.time())
-            fragment = urlencode(
-                {"port": port, "handoff": handoff, "state": launch.state}
-            )
-            return_url = f"{RETURN_URL}#{fragment}"
-            if not open_url(return_url):
-                raise RuntimeError("The canonical Print Studio return page could not be opened.")
+        print(
+            f"Print Agent API: http://{_HOST}:{port}; allowed origin: {allowed_origin}",
+            file=output,
+        )
         server_thread.join()
         if server_error:
             raise RuntimeError("The local Print Agent server stopped unexpectedly.") from server_error[0]
         return port
     except KeyboardInterrupt:
-        if server is not None:
+        return None
+    finally:
+        if server is not None and server_thread is not None:
             server.should_exit = True
         if server_thread is not None:
             server_thread.join()
-        return None
-    finally:
-        if server is not None and server_thread is not None and server_thread.is_alive():
-            server.should_exit = True
-            server_thread.join()
-        sock.close()
+        api_socket.close()
 
 
 if __name__ == "__main__":

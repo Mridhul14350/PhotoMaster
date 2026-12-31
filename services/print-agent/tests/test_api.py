@@ -1,9 +1,7 @@
 import asyncio
 import threading
-import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 from urllib.parse import quote
 
 from httpx import ASGITransport, AsyncClient
@@ -25,11 +23,11 @@ from photomaster_print.models import (
     PrinterSummary,
     RenderingIntent,
 )
-from photomaster_print.security import HandoffStore
 
 
 ORIGIN = "https://photomaster.example"
-TOKEN_HEADER = "X-Session-Token"
+DEV_ORIGIN = "http://127.0.0.1:4319"
+TOKEN_HEADER = "Authorization"
 IMAGE = ImageMetadata(
     "image-123",
     "portrait.png",
@@ -125,8 +123,8 @@ class FakeImages:
     def __init__(self):
         self.calls = []
 
-    def open_image(self, path):
-        self.calls.append(("open_image", path))
+    def open_uploaded_image(self, file_name, content):
+        self.calls.append(("open_uploaded_image", file_name, content))
         return IMAGE
 
     def get_metadata(self, image_id):
@@ -162,24 +160,13 @@ class FakeJobs:
         return JOB
 
 
-class FakeFileDialog:
-    def __init__(self, selection=None):
-        self.selection = selection
-        self.calls = 0
-
-    def open_image(self):
-        self.calls += 1
-        return self.selection
-
-
 class FakeApplication:
-    def __init__(self, selection=None):
+    def __init__(self):
         self.state_store = FakeStateStore()
         self.printers = FakePrinters()
         self.images = FakeImages()
         self.previews = FakePreviews()
         self.jobs = FakeJobs()
-        self.file_dialog = FakeFileDialog(selection)
 
     def service_calls(self):
         return (
@@ -188,82 +175,42 @@ class FakeApplication:
             + self.images.calls
             + self.previews.calls
             + self.jobs.calls
-            + [("dialog",)] * self.file_dialog.calls
         )
+
+
+class FixedConnectionToken:
+    def __init__(self, configured):
+        self.configured = configured
+
+    def validate(self, candidate):
+        return isinstance(candidate, str) and candidate == self.configured
 
 
 class PrintApiTests(unittest.TestCase):
     def setUp(self):
-        self.application = FakeApplication(Path("C:/private/photo.png"))
-        self.handoffs = HandoffStore()
-        self.ticket = self.handoffs.create(time.time())
+        self.application = FakeApplication()
+        self.token = "configured-agent-token-" + ("a" * 32)
+        self.connection_token = FixedConnectionToken(self.token)
         from photomaster_print.api.app import create_app
 
-        self.app = create_app(self.application, self.handoffs)
-        self.client = TestClient(self.app)
-        exchanged = self.client.post(
-            "/api/session/exchange",
-            headers={"Origin": ORIGIN},
-            json={"handoff": self.ticket},
-        )
-        self.assertEqual(exchanged.status_code, 200)
-        self.token = exchanged.json()["sessionToken"]
-        self.headers = {"Origin": ORIGIN, TOKEN_HEADER: self.token}
+        self.app = create_app(self.application, self.connection_token)
+        self.client = TestClient(self.app, raise_server_exceptions=False)
+        self.headers = {"Origin": ORIGIN, TOKEN_HEADER: f"Bearer {self.token}"}
 
-    def test_exchange_returns_only_session_fields_and_requires_exact_origin(self):
-        ticket = self.handoffs.create(time.time())
+    def test_session_exchange_route_is_removed(self):
         response = self.client.post(
             "/api/session/exchange",
-            headers={"Origin": ORIGIN},
-            json={"handoff": ticket},
+            headers=self.headers,
         )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(set(response.json()), {"sessionToken", "expiresAt"})
-        self.assertNotIn(ticket, response.text)
+        self.assertEqual(response.status_code, 404)
 
-        for origin in (None, "https://sub.photomaster.example", "https://attacker.example", "*"):
-            headers = {} if origin is None else {"Origin": origin}
-            response = self.client.post(
-                "/api/session/exchange",
-                headers=headers,
-                json={"handoff": self.handoffs.create(time.time())},
-            )
-            self.assertEqual(response.status_code, 403)
-            self.assertEqual(response.json()["error"]["code"], "ORIGIN_NOT_ALLOWED")
-            self.assertNotIn("sessionToken", response.text)
-
-    def test_exchange_rejects_malformed_bodies_with_structured_errors(self):
-        for body in ("{", "[]", '{"handoff": 7}', '{"other":"value"}'):
-            response = self.client.post(
-                "/api/session/exchange",
-                headers={"Origin": ORIGIN, "Content-Type": "application/json"},
-                content=body,
-            )
-            self.assertEqual(response.status_code, 400)
-            self.assertEqual(set(response.json()), {"error"})
-            self.assertEqual(set(response.json()["error"]), {"code", "message"})
-            self.assertEqual(response.json()["error"]["code"], "INVALID_REQUEST_BODY")
-
-    def test_empty_handoff_is_rejected_as_an_invalid_ticket(self):
-        response = self.client.post(
-            "/api/session/exchange",
-            headers={"Origin": ORIGIN},
-            json={"handoff": ""},
-        )
-        self.assertEqual(response.status_code, 401)
-        self.assertEqual(response.json()["error"]["code"], "HANDOFF_INVALID")
-        self.assertNotIn("sessionToken", response.text)
-
-    def test_health_and_image_routes_match_page_contract_without_local_paths(self):
+    def test_health_and_image_metadata_routes_never_disclose_local_paths(self):
         health = self.client.get("/api/health", headers=self.headers)
         self.assertEqual(health.status_code, 200)
         self.assertEqual(health.json(), {"status": "ok"})
         self.assertEqual(health.headers["Access-Control-Allow-Origin"], ORIGIN)
         self.assertEqual(health.headers["Vary"], "Origin")
 
-        selected = self.client.post("/api/dialogs/open-image", headers=self.headers)
-        self.assertEqual(selected.status_code, 200)
-        self.assertEqual(selected.json(), {"id": IMAGE.id})
         metadata = self.client.get(f"/api/images/{IMAGE.id}", headers=self.headers)
         self.assertEqual(
             metadata.json(),
@@ -277,14 +224,31 @@ class PrintApiTests(unittest.TestCase):
                 "embeddedProfileName": None,
             },
         )
-        self.assertNotIn("C:/private", selected.text + metadata.text)
-        self.assertNotIn(self.token, selected.text + metadata.text)
+        self.assertNotIn("C:/private", metadata.text)
+        self.assertNotIn(self.token, metadata.text)
 
-    def test_open_image_cancellation_returns_empty_204(self):
-        self.application.file_dialog.selection = None
+    def test_browser_image_upload_returns_only_the_image_id(self):
+        response = self.client.post(
+            "/api/images",
+            headers={
+                **self.headers,
+                "Content-Type": "application/octet-stream",
+                "X-Photo-Filename": "portrait%20photo.png",
+            },
+            content=b"synthetic-image-bytes",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"id": IMAGE.id})
+        self.assertEqual(
+            self.application.images.calls,
+            [("open_uploaded_image", "portrait photo.png", b"synthetic-image-bytes")],
+        )
+        self.assertNotIn(self.token, response.text)
+
+    def test_native_file_picker_route_is_removed(self):
         response = self.client.post("/api/dialogs/open-image", headers=self.headers)
-        self.assertEqual(response.status_code, 204)
-        self.assertEqual(response.content, b"")
+        self.assertEqual(response.status_code, 404)
 
     def test_preview_uses_exact_payload_and_never_claims_soft_proof(self):
         response = self.client.post(
@@ -404,21 +368,15 @@ class PrintApiTests(unittest.TestCase):
     def test_all_protected_routes_reject_missing_or_invalid_tokens(self):
         for headers in (
             {"Origin": ORIGIN},
-            {"Origin": ORIGIN, TOKEN_HEADER: "invalid-token"},
+            {"Origin": ORIGIN, TOKEN_HEADER: "Bearer invalid-token"},
+            {"Origin": ORIGIN, "X-Connection-Token": self.token},
         ):
             response = self.client.get("/api/printers", headers=headers)
             self.assertEqual(response.status_code, 401)
-            self.assertEqual(response.json()["error"]["code"], "SESSION_INVALID")
+            self.assertEqual(response.json()["error"]["code"], "CONNECTION_TOKEN_INVALID")
             self.assertEqual(response.headers["Access-Control-Allow-Origin"], ORIGIN)
             self.assertEqual(response.headers["Vary"], "Origin")
 
-        future = time.time() + 30 * 60 + 1
-        with patch("photomaster_print.api.app.time.time", return_value=future):
-            response = self.client.get("/api/printers", headers=self.headers)
-        self.assertEqual(response.status_code, 401)
-        self.assertEqual(response.json()["error"]["code"], "SESSION_INVALID")
-        self.assertEqual(response.headers["Access-Control-Allow-Origin"], ORIGIN)
-        self.assertEqual(response.headers["Vary"], "Origin")
         self.assertEqual(self.application.printers.calls, [])
 
     def test_internal_error_response_is_structured_and_cors_readable(self):
@@ -441,9 +399,9 @@ class PrintApiTests(unittest.TestCase):
 
     def test_all_protected_routes_reject_missing_or_wrong_origin_before_services(self):
         for headers in (
-            {TOKEN_HEADER: self.token},
-            {"Origin": "https://photomaster.example.evil", TOKEN_HEADER: self.token},
-            {"Origin": "*", TOKEN_HEADER: self.token},
+            {TOKEN_HEADER: f"Bearer {self.token}"},
+            {"Origin": "https://photomaster.example.evil", TOKEN_HEADER: f"Bearer {self.token}"},
+            {"Origin": "*", TOKEN_HEADER: f"Bearer {self.token}"},
         ):
             response = self.client.get("/api/printers", headers=headers)
             self.assertEqual(response.status_code, 403)
@@ -459,7 +417,7 @@ class PrintApiTests(unittest.TestCase):
             headers={
                 "Origin": ORIGIN,
                 "Access-Control-Request-Method": "POST",
-                "Access-Control-Request-Headers": "content-type, x-session-token",
+                "Access-Control-Request-Headers": "content-type, authorization, x-photo-filename",
             },
         )
         self.assertEqual(response.status_code, 204)
@@ -471,7 +429,7 @@ class PrintApiTests(unittest.TestCase):
         )
         self.assertEqual(
             {value.lower() for value in response.headers["Access-Control-Allow-Headers"].split(", ")},
-            {"content-type", "x-session-token"},
+            {"content-type", "authorization", "x-photo-filename"},
         )
         self.assertNotIn("Access-Control-Allow-Credentials", response.headers)
         self.assertEqual(before, self.application.service_calls())
@@ -499,12 +457,50 @@ class PrintApiTests(unittest.TestCase):
         self.assertEqual(self.application.service_calls(), [])
 
 
+class DevelopmentOriginApiTests(unittest.TestCase):
+    def test_dev_origin_is_exactly_configured_for_cors_and_direct_auth(self):
+        from photomaster_print.api.app import create_app
+
+        application = FakeApplication()
+        token = "configured-agent-token-" + ("b" * 32)
+        client = TestClient(
+            create_app(
+                application,
+                FixedConnectionToken(token),
+                allowed_origin=DEV_ORIGIN,
+            ),
+            raise_server_exceptions=False,
+        )
+
+        connected = client.get(
+            "/api/health",
+            headers={"Origin": DEV_ORIGIN, TOKEN_HEADER: f"Bearer {token}"},
+        )
+        preflight = client.options(
+            "/api/health",
+            headers={
+                "Origin": DEV_ORIGIN,
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        rejected_production_origin = client.get(
+            "/api/health",
+            headers={"Origin": ORIGIN, TOKEN_HEADER: f"Bearer {token}"},
+        )
+
+        self.assertEqual(connected.status_code, 200)
+        self.assertEqual(connected.headers["Access-Control-Allow-Origin"], DEV_ORIGIN)
+        self.assertEqual(preflight.status_code, 204)
+        self.assertEqual(preflight.headers["Access-Control-Allow-Origin"], DEV_ORIGIN)
+        self.assertEqual(rejected_production_origin.status_code, 403)
+
+
 class PrintApiConcurrencyTests(unittest.TestCase):
     def test_blocked_preview_does_not_block_independent_health_request(self):
         asyncio.run(self._assert_blocked_preview_does_not_block_health())
 
     async def _assert_blocked_preview_does_not_block_health(self):
-        application = FakeApplication(Path("C:/private/photo.png"))
+        application = FakeApplication()
         preview_started = threading.Event()
         release_preview = threading.Event()
 
@@ -515,25 +511,16 @@ class PrintApiConcurrencyTests(unittest.TestCase):
                 return PREVIEW
 
         application.previews = BlockingPreviews()
-        handoffs = HandoffStore()
-        ticket = handoffs.create(time.time())
+        token = "configured-agent-token-" + ("c" * 32)
         from photomaster_print.api.app import create_app
 
-        app = create_app(application, handoffs)
+        app = create_app(application, FixedConnectionToken(token))
 
         async with AsyncClient(
-            transport=ASGITransport(app=app),
+            transport=ASGITransport(app=app, raise_app_exceptions=False),
             base_url="http://test",
         ) as client:
-            exchanged = await client.post(
-                "/api/session/exchange",
-                headers={"Origin": ORIGIN},
-                json={"handoff": ticket},
-            )
-            headers = {
-                "Origin": ORIGIN,
-                TOKEN_HEADER: exchanged.json()["sessionToken"],
-            }
+            headers = {"Origin": ORIGIN, TOKEN_HEADER: f"Bearer {token}"}
             release_timer = threading.Timer(0.5, release_preview.set)
             release_timer.daemon = True
             release_timer.start()

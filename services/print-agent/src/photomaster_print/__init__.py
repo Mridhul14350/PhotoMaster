@@ -17,7 +17,6 @@ from .models import (
     PrinterSummary,
     Profile,
     RenderingIntent,
-    SessionResponse,
 )
 
 __version__ = "0.1.0"
@@ -39,6 +38,5 @@ __all__ = [
     "PrinterSummary",
     "Profile",
     "RenderingIntent",
-    "SessionResponse",
     "__version__",
 ]

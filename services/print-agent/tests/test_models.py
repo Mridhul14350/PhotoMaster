@@ -1,6 +1,5 @@
 import json
 import unittest
-from datetime import datetime, timezone
 
 from photomaster_print.errors import AgentError
 from photomaster_print.models import (
@@ -19,7 +18,6 @@ from photomaster_print.models import (
     PrinterSummary,
     Profile,
     RenderingIntent,
-    SessionResponse,
 )
 
 
@@ -164,16 +162,6 @@ class ModelContractTests(unittest.TestCase):
         for model, expected in models:
             with self.subTest(model=type(model).__name__):
                 self.assertEqual(json.loads(json.dumps(model.to_dict())), expected)
-
-    def test_session_response_uses_api_camel_case_and_iso_timestamp(self):
-        response = SessionResponse(
-            "session-secret",
-            datetime(2026, 12, 31, 1, 2, 3, tzinfo=timezone.utc),
-        )
-        self.assertEqual(
-            response.to_dict(),
-            {"sessionToken": "session-secret", "expiresAt": "2026-12-31T01:02:03+00:00"},
-        )
 
     def test_enum_values_match_the_typescript_contract(self):
         self.assertEqual([value.value for value in FitMode], ["fit", "fill", "stretch"])

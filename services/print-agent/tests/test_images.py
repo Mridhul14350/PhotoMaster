@@ -1,3 +1,4 @@
+import io
 import json
 import tempfile
 import unittest
@@ -7,7 +8,7 @@ from unittest.mock import patch
 from PIL import Image, ImageCms
 
 from photomaster_print.errors import AgentError
-from photomaster_print.images import FileDialog, ImageStore
+from photomaster_print.images import ImageStore
 
 
 class ImageStoreTests(unittest.TestCase):
@@ -17,6 +18,7 @@ class ImageStoreTests(unittest.TestCase):
         self.store = ImageStore()
 
     def tearDown(self):
+        self.store.close()
         self.temp_dir.cleanup()
 
     def _save_image(self, name, image, format_name, **options):
@@ -53,6 +55,25 @@ class ImageStoreTests(unittest.TestCase):
         self.assertEqual(metadata.bit_depth, 8)
         self.assertTrue(metadata.embedded_profile_name)
         self.assertEqual(path.read_bytes(), source_bytes)
+
+    def test_browser_upload_is_saved_under_a_safe_name_and_removed_when_expired(self):
+        now = [10.0]
+        store = ImageStore(ttl_seconds=5, clock=lambda: now[0])
+        self.addCleanup(store.close)
+        content = io.BytesIO()
+        Image.new("RGB", (4, 3), "red").save(content, format="PNG")
+
+        metadata = store.open_uploaded_image(r"..\private\portrait.png", content.getvalue())
+
+        stored_path = store.get_local_path(metadata.id)
+        self.assertEqual(metadata.file_name, "portrait.png")
+        self.assertTrue(stored_path.is_file())
+        self.assertNotEqual(stored_path.parent, self.root)
+        now[0] = 15.0
+        with self.assertRaises(AgentError) as raised:
+            store.get_metadata(metadata.id)
+        self.assertEqual(raised.exception.code, "IMAGE_EXPIRED")
+        self.assertFalse(stored_path.exists())
 
     def test_path_like_embedded_profile_description_is_not_serialized(self):
         profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
@@ -218,17 +239,6 @@ class ImageStoreTests(unittest.TestCase):
 
         self.assertEqual(raised.exception.code, "IMAGE_NOT_FOUND")
         self.assertNotIn(str(path), raised.exception.message)
-
-    def test_native_file_dialog_cancellation_returns_none(self):
-        dialog = FileDialog(picker=lambda: "")
-
-        self.assertIsNone(dialog.open_image())
-
-    def test_file_dialog_returns_injected_local_selection(self):
-        selected = self.root / "portrait.jpg"
-        dialog = FileDialog(picker=lambda: str(selected))
-
-        self.assertEqual(dialog.open_image(), selected)
 
     def test_get_local_path_is_internal_mapping_and_not_metadata(self):
         path = self._save_image("portrait.png", Image.new("RGB", (2, 2)), "PNG")

@@ -215,8 +215,21 @@ class WindowsPrinterAdapter(PrinterAdapter):
             paper_name = paper_names[index] if index < len(paper_names) else None
             size = paper_sizes[index] if index < len(paper_sizes) else None
             width_mm = height_mm = None
-            if size and len(size) >= 2 and size[0] > 0 and size[1] > 0:
-                width_mm, height_mm = size[0] / 10, size[1] / 10
+            if isinstance(size, dict):
+                width, height = size.get("x"), size.get("y")
+            elif size and len(size) >= 2:
+                width, height = size[0], size[1]
+            else:
+                width = height = None
+            if (
+                isinstance(width, (int, float))
+                and not isinstance(width, bool)
+                and isinstance(height, (int, float))
+                and not isinstance(height, bool)
+                and width > 0
+                and height > 0
+            ):
+                width_mm, height_mm = width / 10, height / 10
             option_id = str(paper_id) if paper_id is not None else str(paper_name)
             papers.append(
                 PaperSizeOption(
@@ -232,14 +245,49 @@ class WindowsPrinterAdapter(PrinterAdapter):
             capability("DC_MEDIATYPENAMES"),
         )
         quality_levels = self._options(capability("DC_QUALITY"), [])
-        quality_levels.extend(
-            PrintOption(
-                f"resolution:{x_dpi}x{y_dpi}",
-                f"{x_dpi} × {y_dpi} dpi",
-            )
-            for x_dpi, y_dpi in capability("DC_ENUMRESOLUTIONS")
-            if x_dpi > 0 and y_dpi > 0
-        )
+        for resolution in capability("DC_ENUMRESOLUTIONS"):
+            if isinstance(resolution, dict):
+                x_dpi = resolution.get("xdpi")
+                y_dpi = resolution.get("ydpi")
+            elif isinstance(resolution, (list, tuple)) and len(resolution) >= 2:
+                x_dpi, y_dpi = resolution[:2]
+            else:
+                continue
+            if (
+                isinstance(x_dpi, (int, float))
+                and not isinstance(x_dpi, bool)
+                and isinstance(y_dpi, (int, float))
+                and not isinstance(y_dpi, bool)
+                and x_dpi > 0
+                and y_dpi > 0
+            ):
+                quality_levels.append(
+                    PrintOption(
+                        f"resolution:{x_dpi}x{y_dpi}",
+                        f"{x_dpi} × {y_dpi} dpi",
+                    )
+                )
+        if not quality_levels:
+            devmode = record.get("pDevMode")
+            print_quality = self._devmode_value(devmode, "PrintQuality")
+            if isinstance(print_quality, int) and not isinstance(print_quality, bool):
+                if print_quality < 0:
+                    quality_levels.append(PrintOption(str(print_quality), "Driver default"))
+                elif print_quality > 0:
+                    y_resolution = self._devmode_value(devmode, "YResolution")
+                    y_dpi = (
+                        y_resolution
+                        if isinstance(y_resolution, int)
+                        and not isinstance(y_resolution, bool)
+                        and y_resolution > 0
+                        else print_quality
+                    )
+                    quality_levels.append(
+                        PrintOption(
+                            f"resolution:{print_quality}x{y_dpi}",
+                            f"{print_quality} × {y_dpi} dpi",
+                        )
+                    )
         try:
             borderless_xml = self._print_ticket_query(printer_name)
         except Exception:

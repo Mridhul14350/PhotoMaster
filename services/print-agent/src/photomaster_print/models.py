@@ -162,9 +162,3 @@ class PrintLogEntry(JsonModel):
     paper_name: str
     profile_name: str | None
     job_status: PrintJobStatus
-
-
-@dataclass
-class SessionResponse(JsonModel):
-    session_token: str
-    expires_at: datetime

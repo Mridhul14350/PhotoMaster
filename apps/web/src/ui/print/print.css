@@ -60,8 +60,44 @@
   color: var(--warn);
 }
 
+.print-connection-form {
+  display: grid;
+  grid-template-columns: minmax(150px, 1.15fr) minmax(150px, 1fr) auto;
+  align-items: end;
+  gap: 12px;
+  flex: 1 1 600px;
+}
+
+.print-connection-form label {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.print-connection-form input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: 42px;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+}
+
+.print-connection-form input:focus-visible {
+  outline: 2px solid var(--focus, var(--ink));
+  outline-offset: 2px;
+}
+
 .print-connection-action {
   flex: none;
+  min-height: 42px;
 }
 
 .print-workspace {
@@ -293,6 +329,19 @@
     grid-template-columns: minmax(0, 1fr);
   }
 
+  .print-connection-card {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .print-connection-form {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .print-connection-form .print-connection-action {
+    grid-column: 1 / -1;
+  }
+
   .print-paper-stage {
     min-height: 340px;
   }
@@ -300,12 +349,15 @@
 
 @media (max-width: 520px) {
   .print-connection-card {
-    align-items: stretch;
-    flex-direction: column;
     padding: 15px;
   }
 
-  .print-connection-action {
+  .print-connection-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .print-connection-form .print-connection-action,
+  .print-connection-card > .print-connection-action {
     width: 100%;
   }
 

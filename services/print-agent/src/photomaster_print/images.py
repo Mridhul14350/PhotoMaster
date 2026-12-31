@@ -3,6 +3,7 @@
 import io
 import os
 import re
+import tempfile
 import time
 import uuid
 import warnings
@@ -32,9 +33,49 @@ class ImageStore:
     ) -> None:
         self._ttl_seconds = ttl_seconds
         self._clock = clock
-        self._images: dict[str, tuple[Path, ImageMetadata, float]] = {}
+        self._upload_temp = None
+        self._images: dict[str, tuple[Path, ImageMetadata, float, bool]] = {}
 
     def open_image(self, path: Path) -> ImageMetadata:
+        return self._open_image(Path(path), None, False)
+
+    def open_uploaded_image(self, file_name: str, content: bytes) -> ImageMetadata:
+        safe_name = _safe_uploaded_file_name(file_name)
+        if len(content) > MAX_FILE_BYTES:
+            raise AgentError(
+                "IMAGE_TOO_LARGE",
+                "The selected image exceeds the file size limit.",
+                413,
+            )
+        path = self._get_upload_directory() / f"{uuid.uuid4().hex}.upload"
+        stored = False
+        try:
+            path.write_bytes(content)
+            metadata = self._open_image(path, safe_name, True)
+            stored = True
+            return metadata
+        finally:
+            if not stored:
+                path.unlink(missing_ok=True)
+
+    def close(self) -> None:
+        if self._upload_temp is not None:
+            self._upload_temp.cleanup()
+            self._upload_temp = None
+
+    def _get_upload_directory(self) -> Path:
+        if self._upload_temp is None:
+            self._upload_temp = tempfile.TemporaryDirectory(
+                prefix="photomaster-print-agent-"
+            )
+        return Path(self._upload_temp.name)
+
+    def _open_image(
+        self,
+        path: Path,
+        file_name: str | None,
+        uploaded: bool,
+    ) -> ImageMetadata:
         source = Path(path)
         try:
             with source.open("rb") as file:
@@ -105,7 +146,7 @@ class ImageStore:
 
         metadata = ImageMetadata(
             id=uuid.uuid4().hex,
-            file_name=source.name,
+            file_name=file_name or source.name,
             width_px=width,
             height_px=height,
             color_mode=image.mode,
@@ -114,7 +155,7 @@ class ImageStore:
         )
         now = self._clock()
         self._prune_expired(now)
-        self._images[metadata.id] = (source, metadata, now + self._ttl_seconds)
+        self._images[metadata.id] = (source, metadata, now + self._ttl_seconds, uploaded)
         return metadata
 
     def get_metadata(self, image_id: str) -> ImageMetadata:
@@ -123,48 +164,47 @@ class ImageStore:
     def get_local_path(self, image_id: str) -> Path:
         return self._get_record(image_id)[0]
 
-    def _get_record(self, image_id: str) -> tuple[Path, ImageMetadata, float]:
+    def _get_record(self, image_id: str) -> tuple[Path, ImageMetadata, float, bool]:
         if not isinstance(image_id, str) or not _IMAGE_ID_PATTERN.fullmatch(image_id):
             raise AgentError("IMAGE_NOT_FOUND", "The selected image was not found.", 404)
         record = self._images.get(image_id)
         if record is None:
             raise AgentError("IMAGE_NOT_FOUND", "The selected image was not found.", 404)
         if self._clock() >= record[2]:
-            self._images.pop(image_id, None)
+            self._discard_record(image_id, record)
             raise AgentError("IMAGE_EXPIRED", "The selected image has expired.", 404)
         if not record[0].is_file():
-            self._images.pop(image_id, None)
+            self._discard_record(image_id, record)
             raise AgentError("IMAGE_EXPIRED", "The selected image is no longer available.", 404)
         return record
 
     def _prune_expired(self, now: float) -> None:
         for image_id, record in tuple(self._images.items()):
             if now >= record[2]:
-                self._images.pop(image_id, None)
+                self._discard_record(image_id, record)
+
+    def _discard_record(
+        self,
+        image_id: str,
+        record: tuple[Path, ImageMetadata, float, bool],
+    ) -> None:
+        self._images.pop(image_id, None)
+        if record[3]:
+            record[0].unlink(missing_ok=True)
 
 
-class FileDialog:
-    def __init__(self, picker: Callable[[], str | Path | None] | None = None) -> None:
-        self._picker = picker
-
-    def open_image(self) -> Path | None:
-        if self._picker is not None:
-            selection = self._picker()
-        else:
-            from tkinter import Tk, filedialog
-
-            root = Tk()
-            root.withdraw()
-            try:
-                selection = filedialog.askopenfilename(
-                    filetypes=[
-                        ("Supported images", "*.jpg *.jpeg *.png *.tif *.tiff"),
-                        ("All files", "*.*"),
-                    ]
-                )
-            finally:
-                root.destroy()
-        return Path(selection) if selection else None
+def _safe_uploaded_file_name(file_name: str) -> str:
+    if not isinstance(file_name, str):
+        raise AgentError("INVALID_IMAGE_UPLOAD", "A photo filename is required.", 400)
+    safe_name = file_name.replace("\\", "/").rsplit("/", 1)[-1]
+    if (
+        not safe_name
+        or safe_name in {".", ".."}
+        or len(safe_name) > 255
+        or any(ord(character) < 32 or ord(character) == 127 for character in safe_name)
+    ):
+        raise AgentError("INVALID_IMAGE_UPLOAD", "The photo filename is invalid.", 400)
+    return safe_name
 
 
 def _bit_depth(image: Image.Image) -> int:

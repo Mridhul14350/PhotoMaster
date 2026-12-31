@@ -1,138 +1,116 @@
-import { test } from "node:test";
 import assert from "node:assert/strict";
-import { SITE_URL } from "../../src/config.js";
+import { test } from "node:test";
 import {
-  consumePrintAgentHandoff,
-  exchangePrintAgentHandoff,
-  printAgentLaunchUrl,
+  clearSavedPrintAgentConnection,
+  normalizePrintAgentApiUrl,
+  readSavedPrintAgentConnection,
+  savePrintAgentConnection,
+  type PrintAgentConnection,
 } from "../../src/ui/print/agent.js";
 
-test("clears the fragment before parsing a handoff and rejects invalid ports, missing tickets, and duplicate fields", () => {
-  const cleanUrl = `${SITE_URL}/print-studio/`;
-  const calls: string[] = [];
-  const replaceUrl = (url: string) => calls.push(url);
+class MemoryStorage implements Storage {
+  private readonly values = new Map<string, string>();
 
-  const valid = consumePrintAgentHandoff(
-    "#port=43123&handoff=one-time-ticket",
-    cleanUrl,
-    replaceUrl,
+  get length() {
+    return this.values.size;
+  }
+
+  clear() {
+    this.values.clear();
+  }
+
+  getItem(key: string) {
+    return this.values.get(key) ?? null;
+  }
+
+  key(index: number) {
+    return [...this.values.keys()][index] ?? null;
+  }
+
+  removeItem(key: string) {
+    this.values.delete(key);
+  }
+
+  setItem(key: string, value: string) {
+    this.values.set(key, value);
+  }
+}
+
+const connection: PrintAgentConnection = {
+  apiBaseUrl: "http://127.0.0.1:43123",
+  connectionToken: "a".repeat(43),
+};
+
+test("normalizes the exact loopback API URL and optional root slash", () => {
+  assert.equal(normalizePrintAgentApiUrl("http://127.0.0.1:43123"), connection.apiBaseUrl);
+  assert.equal(normalizePrintAgentApiUrl(" http://127.0.0.1:43123/ "), connection.apiBaseUrl);
+  assert.equal(normalizePrintAgentApiUrl("http://127.0.0.1:1"), "http://127.0.0.1:1");
+  assert.equal(
+    normalizePrintAgentApiUrl("http://127.0.0.1:65535"),
+    "http://127.0.0.1:65535",
   );
-  assert.deepEqual(calls, [cleanUrl]);
-  assert.deepEqual(valid, { port: 43123, ticket: "one-time-ticket" });
-
-  for (const hash of [
-    "#port=0&handoff=ticket",
-    "#port=65536&handoff=ticket",
-    "#port=abc&handoff=ticket",
-    "#port=43123",
-    "#handoff=ticket",
-    "#port=43123&handoff=",
-    "#port=43123&handoff=first&handoff=second",
-    "#port=43123&port=43124&handoff=ticket",
-    "#port=43123&handoff=ticket&extra=value",
-  ]) {
-    assert.equal(
-      consumePrintAgentHandoff(hash, cleanUrl, replaceUrl),
-      null,
-      hash,
-    );
-    assert.equal(calls.at(-1), cleanUrl, `fragment cleared for ${hash}`);
-  }
-
 });
 
-test("builds the registered agent URL only for the public Print Studio return URL", () => {
-  const returnUrl = `${SITE_URL}/print-studio/`;
-  const launchUrl = printAgentLaunchUrl(returnUrl);
-  const parsed = new URL(launchUrl);
-  assert.equal(parsed.protocol, "photomaster-print:");
-  assert.equal(parsed.hostname, "connect");
-  assert.equal(parsed.searchParams.get("return"), returnUrl);
-
-  for (const invalidUrl of [
-    `${SITE_URL}/studio/`,
-    `${SITE_URL}/print-studio/#handoff=secret`,
-    "https://evil.example/print-studio/",
-    "http://photomaster.example/print-studio/",
+test("rejects malformed or non-loopback API URLs", () => {
+  for (const value of [
+    "",
+    "http://127.0.0.1",
+    "http://127.0.0.1:0",
+    "http://127.0.0.1:65536",
+    "http://localhost:43123",
+    "http://127.0.0.2:43123",
+    "http://[::1]:43123",
+    "https://127.0.0.1:43123",
+    "http://user:pass@127.0.0.1:43123",
+    "http://127.0.0.1:43123/api",
+    "http://127.0.0.1:43123?token=secret",
+    "http://127.0.0.1:43123#fragment",
+    "http://127.0.0.1:43123?",
+    "http://127.0.0.1:43123#",
   ]) {
-    assert.throws(() => printAgentLaunchUrl(invalidUrl));
+    assert.throws(() => normalizePrintAgentApiUrl(value), TypeError, value);
   }
 });
 
-test("exchanges a one-time handoff with the local session endpoint and rejects failed responses", async () => {
-  const requests: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
-  const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
-  const fetchImpl: typeof fetch = async (input, init) => {
-    requests.push({ input, init });
-    return new Response(JSON.stringify({
-      sessionToken: "session-secret",
-      expiresAt,
-    }), { status: 200, headers: { "Content-Type": "application/json" } });
+test("saves, restores, and clears a validated connection in the provided storage", () => {
+  const storage = new MemoryStorage();
+
+  assert.equal(readSavedPrintAgentConnection(storage), null);
+  savePrintAgentConnection(storage, connection);
+  assert.deepEqual(readSavedPrintAgentConnection(storage), connection);
+  clearSavedPrintAgentConnection(storage);
+  assert.equal(readSavedPrintAgentConnection(storage), null);
+});
+
+test("rejects malformed saved connection data instead of treating it as disconnected", () => {
+  const storage = new MemoryStorage();
+  storage.setItem("photomaster.printAgentConnection.v1", "{bad json");
+  assert.throws(() => readSavedPrintAgentConnection(storage));
+
+  storage.setItem(
+    "photomaster.printAgentConnection.v1",
+    JSON.stringify({ apiBaseUrl: "http://localhost:43123", connectionToken: "secret" }),
+  );
+  assert.throws(() => readSavedPrintAgentConnection(storage));
+
+  storage.setItem(
+    "photomaster.printAgentConnection.v1",
+    JSON.stringify({ ...connection, extra: true }),
+  );
+  assert.throws(() => readSavedPrintAgentConnection(storage));
+});
+
+test("surfaces storage access failures for read, save, and clear", () => {
+  const brokenStorage: Storage = {
+    get length(): number { throw new Error("storage denied"); },
+    clear() { throw new Error("storage denied"); },
+    getItem(): string | null { throw new Error("storage denied"); },
+    key(): string | null { throw new Error("storage denied"); },
+    removeItem() { throw new Error("storage denied"); },
+    setItem() { throw new Error("storage denied"); },
   };
 
-  const session = await exchangePrintAgentHandoff(
-    { port: 43123, ticket: "one-time-ticket" },
-    fetchImpl,
-  );
-  assert.equal(requests.length, 1);
-  assert.equal(requests[0]?.input, "http://127.0.0.1:43123/api/session/exchange");
-  assert.equal(requests[0]?.init?.method, "POST");
-  assert.equal(requests[0]?.init?.redirect, "error");
-  assert.deepEqual(
-    JSON.parse(String(requests[0]?.init?.body)),
-    { handoff: "one-time-ticket" },
-  );
-  const headers = new Headers(requests[0]?.init?.headers);
-  assert.equal(headers.get("Content-Type"), "application/json");
-  assert.equal(headers.has("X-Session-Token"), false);
-  assert.deepEqual(session, {
-    apiBaseUrl: "http://127.0.0.1:43123",
-    sessionToken: "session-secret",
-    expiresAt,
-  });
-  assert.equal(JSON.stringify(session).includes("one-time-ticket"), false);
-
-  let invalidFetchCalls = 0;
-  await assert.rejects(
-    exchangePrintAgentHandoff(
-      { port: 65536, ticket: "one-time-ticket" },
-      async () => {
-        invalidFetchCalls += 1;
-        return new Response(null, { status: 200 });
-      },
-    ),
-  );
-  assert.equal(invalidFetchCalls, 0);
-
-  await assert.rejects(
-    exchangePrintAgentHandoff(
-      { port: 43123, ticket: "one-time-ticket" },
-      async () => new Response(
-        JSON.stringify({ error: { code: "HANDOFF_EXPIRED" } }),
-        { status: 401 },
-      ),
-    ),
-  );
-  await assert.rejects(
-    exchangePrintAgentHandoff(
-      { port: 43123, ticket: "one-time-ticket" },
-      async () => new Response(
-        JSON.stringify({
-          sessionToken: "session-secret",
-          expiresAt: new Date(Date.now() - 60_000).toISOString(),
-        }),
-        { status: 200 },
-      ),
-    ),
-    /invalid session/,
-  );
-  await assert.rejects(
-    exchangePrintAgentHandoff(
-      { port: 43123, ticket: "one-time-ticket" },
-      async () => new Response(
-        JSON.stringify({ sessionToken: "", expiresAt: "not-a-date" }),
-        { status: 200 },
-      ),
-    ),
-  );
+  assert.throws(() => readSavedPrintAgentConnection(brokenStorage));
+  assert.throws(() => savePrintAgentConnection(brokenStorage, connection));
+  assert.throws(() => clearSavedPrintAgentConnection(brokenStorage));
 });

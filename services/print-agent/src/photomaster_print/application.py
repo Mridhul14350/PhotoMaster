@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from .images import FileDialog, ImageStore
+from .images import ImageStore
 from .imaging.preview import PreviewRenderer
 from .jobs import JobService
 from .printers.base import PrinterService
@@ -16,4 +16,3 @@ class AgentApplication:
     images: ImageStore
     previews: PreviewRenderer
     jobs: JobService
-    file_dialog: FileDialog

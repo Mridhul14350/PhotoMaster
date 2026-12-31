@@ -1,120 +1,27 @@
-"""Explicit per-user Windows registration for the Print Agent URL protocol."""
+"""Explicit cleanup for the Print Agent's former Windows URL registration."""
 
 import importlib
-import re
 import sys
-from dataclasses import dataclass
-from urllib.parse import parse_qsl, urlsplit
 
 
-PROTOCOL_SCHEME = "photomaster-print"
 PROTOCOL_KEY = r"Software\Classes\photomaster-print"
-RETURN_URL = "https://photomaster.example/print-studio/"
-_STATE_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+PRODUCTION_ORIGIN = "https://photomaster.example"
+DEV_ORIGIN = "http://127.0.0.1:4319"
 _PROTOCOL_DESCRIPTION = "URL:PhotoMaster Print Protocol"
 
 
 class ProtocolError(ValueError):
-    """A launch URI or protocol registration is invalid or not owned."""
+    """A protocol registration is invalid or not owned."""
 
 
-@dataclass(frozen=True)
-class LaunchRequest:
-    return_url: str
-    state: str
-
-
-def parse_launch_uri(uri: str) -> LaunchRequest:
-    """Validate the one public protocol URI shape accepted by the agent."""
-    if not isinstance(uri, str) or "#" in uri:
-        raise ProtocolError("The Print Agent launch URI is invalid.")
-    try:
-        parsed = urlsplit(uri)
-        pairs = parse_qsl(parsed.query, keep_blank_values=True, strict_parsing=True)
-    except (TypeError, ValueError):
-        raise ProtocolError("The Print Agent launch URI is invalid.") from None
-
-    if (
-        uri.partition(":")[0] != PROTOCOL_SCHEME
-        or not uri.startswith(PROTOCOL_SCHEME + "://")
-        or parsed.scheme != PROTOCOL_SCHEME
-        or parsed.netloc != "connect"
-        or parsed.path
-        or parsed.fragment
-        or len(parsed.query.split("&")) != 2
-        or any(not part or "=" not in part for part in parsed.query.split("&"))
-        or len(pairs) != 2
-        or {key for key, _ in pairs} != {"return", "state"}
-        or len({key for key, _ in pairs}) != len(pairs)
-    ):
-        raise ProtocolError("The Print Agent launch URI is invalid.")
-
-    parameters = dict(pairs)
-    state = parameters["state"]
-    raw_parameters = dict(part.split("=", 1) for part in parsed.query.split("&"))
-    if (
-        parameters["return"] != RETURN_URL
-        or set(raw_parameters) != {"return", "state"}
-        or not _STATE_PATTERN.fullmatch(state)
-        or not _STATE_PATTERN.fullmatch(raw_parameters["state"])
-    ):
-        raise ProtocolError("The Print Agent launch URI is invalid.")
-    return LaunchRequest(RETURN_URL, state)
-
-
-def build_protocol_command(executable: str = sys.executable) -> str:
-    """Build the exact command installed for the current Python interpreter."""
-    return f'"{executable}" -m photomaster_print --launch-uri "%1"'
-
-
-def register_protocol(registry=None, executable: str = sys.executable) -> str:
-    """Register the URI handler under HKCU only; never called implicitly."""
-    winreg = registry if registry is not None else _load_winreg()
-    command = build_protocol_command(executable)
-    if _registration_exists(winreg):
-        if _is_owned(winreg, command):
-            return command
-        raise ProtocolError("The photomaster-print protocol is registered by another application.")
-
-    try:
-        root = winreg.CreateKeyEx(
-            winreg.HKEY_CURRENT_USER,
-            PROTOCOL_KEY,
-            0,
-            winreg.KEY_READ | winreg.KEY_WRITE,
-        )
-        try:
-            winreg.SetValueEx(root, "", 0, winreg.REG_SZ, _PROTOCOL_DESCRIPTION)
-            winreg.SetValueEx(root, "URL Protocol", 0, winreg.REG_SZ, "")
-        finally:
-            _close_key(winreg, root)
-        shell = winreg.CreateKeyEx(
-            winreg.HKEY_CURRENT_USER,
-            PROTOCOL_KEY + r"\shell",
-            0,
-            winreg.KEY_READ | winreg.KEY_WRITE,
-        )
-        _close_key(winreg, shell)
-        open_key = winreg.CreateKeyEx(
-            winreg.HKEY_CURRENT_USER,
-            PROTOCOL_KEY + r"\shell\open",
-            0,
-            winreg.KEY_READ | winreg.KEY_WRITE,
-        )
-        _close_key(winreg, open_key)
-        command_key = winreg.CreateKeyEx(
-            winreg.HKEY_CURRENT_USER,
-            PROTOCOL_KEY + r"\shell\open\command",
-            0,
-            winreg.KEY_READ | winreg.KEY_WRITE,
-        )
-        try:
-            winreg.SetValueEx(command_key, "", 0, winreg.REG_SZ, command)
-        finally:
-            _close_key(winreg, command_key)
-    except OSError as error:
-        raise ProtocolError("The photomaster-print protocol could not be registered for this user.") from error
-    return command
+def build_protocol_command(
+    executable: str = sys.executable,
+    *,
+    allow_dev_origin: bool = False,
+) -> str:
+    """Build a previous command string for exact registration ownership checks."""
+    dev_flag = " --allow-dev-origin" if allow_dev_origin else ""
+    return f'"{executable}" -m photomaster_print{dev_flag} --launch-uri "%1"'
 
 
 def unregister_protocol(registry=None, executable: str = sys.executable) -> bool:
@@ -122,7 +29,10 @@ def unregister_protocol(registry=None, executable: str = sys.executable) -> bool
     winreg = registry if registry is not None else _load_winreg()
     if not _registration_exists(winreg):
         return False
-    if not _is_owned(winreg, build_protocol_command(executable)):
+    if not any(
+        _is_owned(winreg, build_protocol_command(executable, allow_dev_origin=allow_dev_origin))
+        for allow_dev_origin in (False, True)
+    ):
         raise ProtocolError("The photomaster-print protocol is not owned by this application.")
 
     try:
@@ -134,7 +44,9 @@ def unregister_protocol(registry=None, executable: str = sys.executable) -> bool
         ):
             winreg.DeleteKey(winreg.HKEY_CURRENT_USER, PROTOCOL_KEY + suffix)
     except OSError as error:
-        raise ProtocolError("The photomaster-print registration contains data this application will not remove.") from error
+        raise ProtocolError(
+            "The photomaster-print registration contains data this application will not remove."
+        ) from error
     return True
 
 
@@ -144,7 +56,9 @@ def _registration_exists(winreg) -> bool:
     except FileNotFoundError:
         return False
     except OSError as error:
-        raise ProtocolError("The photomaster-print registration could not be inspected for this user.") from error
+        raise ProtocolError(
+            "The photomaster-print registration could not be inspected for this user."
+        ) from error
     _close_key(winreg, key)
     return True
 
@@ -161,10 +75,14 @@ def _is_owned(winreg, expected_command: str) -> bool:
         for path in paths:
             keys.append(winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_READ))
         root, shell, open_key, command_key = keys
-        if (
-            winreg.QueryValueEx(root, "")[0] != _PROTOCOL_DESCRIPTION
-            or winreg.QueryValueEx(root, "URL Protocol")[0] != ""
-            or winreg.QueryValueEx(command_key, "")[0] != expected_command
+        expected_values = (
+            (root, "", _PROTOCOL_DESCRIPTION),
+            (root, "URL Protocol", ""),
+            (command_key, "", expected_command),
+        )
+        if any(
+            winreg.QueryValueEx(key, name) != (value, winreg.REG_SZ)
+            for key, name, value in expected_values
         ):
             return False
         return (
@@ -206,8 +124,8 @@ def _close_key(winreg, key) -> None:
 
 def _load_winreg():
     if sys.platform != "win32":
-        raise ProtocolError("Windows protocol registration is available only on Windows.")
+        raise ProtocolError("Windows protocol cleanup is available only on Windows.")
     try:
         return importlib.import_module("winreg")
     except ImportError as error:
-        raise ProtocolError("Windows protocol registration is unavailable.") from error
+        raise ProtocolError("Windows protocol cleanup is unavailable.") from error

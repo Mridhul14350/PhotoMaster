@@ -1,30 +1,18 @@
 import io
 import threading
-import time
 import unittest
-from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
 from photomaster_print.application import AgentApplication
-from photomaster_print.cli import (
-    CliDependencies,
-    _shutdown_agent_services,
-    main,
-)
-from photomaster_print.errors import AgentError
-from photomaster_print.protocol import RETURN_URL
-from photomaster_print.security import HandoffStore
+from photomaster_print.cli import CliDependencies, main
+from photomaster_print.images import ImageStore
 
 
 ORIGIN = "https://photomaster.example"
-STATE = "b" * 64
-LAUNCH_URI = (
-    "photomaster-print://connect?return="
-    "https%3A%2F%2Fphotomaster.example%2Fprint-studio%2F&state="
-    + STATE
-)
+DEV_ORIGIN = "http://127.0.0.1:4319"
+TOKEN = "configured-agent-token-" + ("a" * 32)
 
 
 class FakeJobs:
@@ -35,23 +23,9 @@ class FakeJobs:
         self.events.append("jobs-shutdown")
 
 
-class CountingHandoffs(HandoffStore):
-    def __init__(self, events):
-        super().__init__()
-        self.events = events
-        self.created = 0
-
-    def create(self, now):
-        self.created += 1
-        return super().create(now)
-
-    def invalidate(self):
-        self.events.append("handoffs-invalidated")
-        super().invalidate()
-
-
 class FakeSocket:
-    def __init__(self):
+    def __init__(self, assigned_port):
+        self.assigned_port = assigned_port
         self.bound = None
         self.listened = False
         self.closed = False
@@ -59,25 +33,25 @@ class FakeSocket:
     def bind(self, address):
         self.bound = address
 
-    def listen(self, backlog):
+    def listen(self, _backlog):
         self.listened = True
 
     def getsockname(self):
-        return self.bound[0], 43123
+        return self.bound[0], self.bound[1] or self.assigned_port
 
     def close(self):
         self.closed = True
 
 
 class FakeServer:
-    def __init__(self, app, jobs, handoffs, started, events):
+    def __init__(self, app, jobs, started_event, events, auto_stop):
         self.app = app
         self.jobs = jobs
-        self.handoffs = handoffs
-        self.started_event = started
+        self.started_event = started_event
         self.events = events
-        self.stop_event = threading.Event()
+        self.auto_stop = auto_stop
         self.started = False
+        self._stop = threading.Event()
         self._should_exit = False
 
     @property
@@ -88,192 +62,162 @@ class FakeServer:
     def should_exit(self, value):
         self._should_exit = value
         if value:
-            self.stop_event.set()
+            self._stop.set()
 
     def run(self, sockets):
         self.sockets = sockets
         self.started = True
         self.started_event.set()
-        if getattr(self, "auto_stop", False):
+        if self.auto_stop:
             self.should_exit = True
-        self.stop_event.wait()
+        self._stop.wait()
 
         async def stop_listener():
             self.events.append("server-stopped")
 
         import asyncio
 
-        asyncio.run(_shutdown_agent_services(self.jobs, self.handoffs, stop_listener))
+        asyncio.run(self.jobs_shutdown(stop_listener))
+
+    async def jobs_shutdown(self, stop_listener):
+        from photomaster_print.cli import _shutdown_agent_services
+
+        await _shutdown_agent_services(self.jobs, stop_listener)
 
 
 class CliTests(unittest.TestCase):
-    def _dependencies(self, on_open=None, auto_stop=False):
+    def _dependencies(self, *, auto_stop=True):
         events = []
         output = io.StringIO()
-        sock = FakeSocket()
-        handoffs = CountingHandoffs(events)
-        jobs = FakeJobs(events)
-        application = AgentApplication(None, None, None, None, jobs, None)
-        from photomaster_print.api.app import create_app
-
-        api_app = create_app(application, handoffs)
-        started = threading.Event()
+        sockets = []
         servers = []
-
-        def server_factory(app, host, port, server_jobs, server_handoffs, event):
-            self.assertEqual(host, "127.0.0.1")
-            self.assertEqual(port, 43123)
-            server = FakeServer(app, server_jobs, server_handoffs, event, events)
-            server.auto_stop = auto_stop
-            servers.append(server)
-            return server
+        jobs = FakeJobs(events)
+        application = AgentApplication(None, None, ImageStore(), None, jobs)
+        apps = []
 
         def runtime_factory():
-            return application, handoffs
+            return application
 
-        def socket_factory(family, socket_type):
+        def socket_factory(_family, _socket_type):
+            sock = FakeSocket(43123)
+            sockets.append(sock)
             return sock
 
-        def open_url(url):
-            if on_open is not None:
-                on_open(url, api_app, handoffs, servers[-1])
-            servers[-1].should_exit = True
-            return True
+        def server_factory(app, host, port, server_jobs, started_event):
+            self.assertEqual(host, "127.0.0.1")
+            self.assertEqual(port, 43123)
+            server = FakeServer(
+                app,
+                server_jobs,
+                started_event,
+                events,
+                auto_stop,
+            )
+            apps.append(app)
+            servers.append(server)
+            return server
 
         dependencies = CliDependencies(
             runtime_factory=runtime_factory,
             socket_factory=socket_factory,
             server_factory=server_factory,
-            open_url=open_url,
             output=output,
             registry=object(),
             executable=r"C:\Python\python.exe",
         )
-        return dependencies, events, output, sock, handoffs, servers
+        return dependencies, events, output, sockets, servers, apps
 
-    def test_cli_requires_exactly_one_supported_command(self):
-        dependencies, _, _, _, _, _ = self._dependencies()
+    def test_parser_removes_protocol_install_and_launch_entry_points(self):
+        from photomaster_print.cli import _parser
 
-        for args in (
-            [],
-            ["serve", "install-protocol"],
-            ["unexpected"],
-            ["--launch-uri"],
-            ["--launch-uri", LAUNCH_URI, "--launch-uri", LAUNCH_URI],
-            ["serve", "--launch-uri", LAUNCH_URI],
-        ):
-            with self.subTest(args=args):
-                with self.assertRaises(SystemExit):
-                    main(args, dependencies=dependencies)
+        parser = _parser()
+        command = next(action for action in parser._actions if action.dest == "command")
+        self.assertEqual(set(command.choices), {"serve", "uninstall-protocol"})
+        self.assertFalse(any(action.dest == "launch_uri" for action in parser._actions))
 
-    def test_explicit_protocol_commands_use_the_injected_registry_only(self):
+    def test_serve_requires_connection_token_before_runtime_or_socket_creation(self):
+        dependencies, _, output, sockets, _, apps = self._dependencies()
+        runtime_calls = []
+        dependencies.runtime_factory = lambda: runtime_calls.append("runtime")
+
+        with patch.dict("os.environ", {}, clear=True):
+            result = main(["serve"], dependencies=dependencies)
+
+        self.assertNotEqual(result, 0)
+        self.assertIn("PHOTOMASTER_PRINT_TOKEN", output.getvalue())
+        self.assertEqual(runtime_calls, [])
+        self.assertEqual(sockets, [])
+        self.assertEqual(apps, [])
+
+    def test_serve_rejects_short_token_before_runtime_or_socket_creation(self):
+        dependencies, _, output, sockets, _, _ = self._dependencies()
+        runtime_calls = []
+        dependencies.runtime_factory = lambda: runtime_calls.append("runtime")
+
+        with patch.dict("os.environ", {"PHOTOMASTER_PRINT_TOKEN": "short"}, clear=True):
+            result = main(["serve"], dependencies=dependencies)
+
+        self.assertNotEqual(result, 0)
+        self.assertIn("32", output.getvalue())
+        self.assertEqual(runtime_calls, [])
+        self.assertEqual(sockets, [])
+
+    def test_serve_binds_loopback_reports_url_and_never_prints_token(self):
+        dependencies, events, output, sockets, servers, apps = self._dependencies()
+
+        with patch.dict("os.environ", {"PHOTOMASTER_PRINT_TOKEN": TOKEN}, clear=True):
+            result = main(["serve"], dependencies=dependencies)
+
+        self.assertEqual(result, 0)
+        self.assertEqual([sock.bound for sock in sockets], [("127.0.0.1", 0)])
+        self.assertTrue(all(sock.listened and sock.closed for sock in sockets))
+        self.assertEqual(len(servers), 1)
+        self.assertEqual(len(apps), 1)
+        self.assertEqual(events, ["jobs-shutdown", "server-stopped"])
+        self.assertIn("http://127.0.0.1:43123", output.getvalue())
+        self.assertIn(ORIGIN, output.getvalue())
+        self.assertNotIn(TOKEN, output.getvalue())
+        with TestClient(servers[0].app) as client:
+            health = client.get(
+                "/api/health",
+                headers={"Origin": ORIGIN, "Authorization": f"Bearer {TOKEN}"},
+            )
+        self.assertEqual(health.status_code, 200)
+
+    def test_development_origin_requires_explicit_serve_flag(self):
+        dependencies, _, output, _, servers, _ = self._dependencies()
+        with patch.dict("os.environ", {"PHOTOMASTER_PRINT_TOKEN": TOKEN}, clear=True):
+            try:
+                result = main(["serve", "--allow-dev-origin"], dependencies=dependencies)
+            except SystemExit as error:
+                self.fail(f"serve must accept explicit development origin: {error}")
+
+        self.assertEqual(result, 0)
+        self.assertIn(DEV_ORIGIN, output.getvalue())
+        with TestClient(servers[0].app) as client:
+            accepted = client.get(
+                "/api/health",
+                headers={"Origin": DEV_ORIGIN, "Authorization": f"Bearer {TOKEN}"},
+            )
+            rejected = client.get(
+                "/api/health",
+                headers={"Origin": ORIGIN, "Authorization": f"Bearer {TOKEN}"},
+            )
+        self.assertEqual(accepted.status_code, 200)
+        self.assertEqual(rejected.status_code, 403)
+
+    def test_uninstall_protocol_remains_explicit(self):
         dependencies, _, output, _, _, _ = self._dependencies()
-        with patch("photomaster_print.cli.register_protocol") as register:
-            result = main(["install-protocol"], dependencies=dependencies)
-        self.assertEqual(result, 0)
-        register.assert_called_once_with(
-            dependencies.registry,
-            executable=dependencies.executable,
-        )
-        self.assertIn("Registered photomaster-print", output.getvalue())
 
-        with patch("photomaster_print.cli.unregister_protocol", return_value=True) as unregister:
+        with patch("photomaster_print.cli.unregister_protocol", return_value=True) as uninstall:
             result = main(["uninstall-protocol"], dependencies=dependencies)
+
         self.assertEqual(result, 0)
-        unregister.assert_called_once_with(
+        uninstall.assert_called_once_with(
             dependencies.registry,
             executable=dependencies.executable,
         )
         self.assertIn("Removed the photomaster-print registration", output.getvalue())
-
-    def test_invalid_launch_uri_is_rejected_before_runtime_or_browser_start(self):
-        dependencies, _, output, _, _, _ = self._dependencies()
-        runtime_calls = []
-        dependencies.runtime_factory = lambda: runtime_calls.append("runtime")
-
-        result = main(
-            ["--launch-uri", LAUNCH_URI + "&unexpected=1"],
-            dependencies=dependencies,
-        )
-
-        self.assertEqual(result, 2)
-        self.assertEqual(runtime_calls, [])
-        self.assertIn("launch URI is invalid", output.getvalue())
-
-    def test_launch_opens_only_canonical_return_and_health_works_in_test_client(self):
-        def exercise_api(url, api_app, handoffs, server):
-            parts = urlsplit(url)
-            self.assertEqual(parts.scheme, "https")
-            self.assertEqual(parts.netloc + parts.path, "photomaster.example/print-studio/")
-            self.assertEqual(parts._replace(fragment="").geturl(), RETURN_URL)
-            params = parse_qs(parts.fragment, strict_parsing=True)
-            self.assertEqual(set(params), {"port", "handoff", "state"})
-            self.assertEqual(params["port"], ["43123"])
-            self.assertEqual(params["state"], [STATE])
-            with TestClient(api_app) as client:
-                exchanged = client.post(
-                    "/api/session/exchange",
-                    headers={"Origin": ORIGIN},
-                    json={"handoff": params["handoff"][0]},
-                )
-                self.assertEqual(exchanged.status_code, 200)
-                session_token = exchanged.json()["sessionToken"]
-                health = client.get(
-                    "/api/health",
-                    headers={"Origin": ORIGIN, "X-Session-Token": session_token},
-                )
-                self.assertEqual(health.status_code, 200)
-                self.assertEqual(health.json(), {"status": "ok"})
-
-        dependencies, events, output, sock, handoffs, servers = self._dependencies(exercise_api)
-
-        result = main(["--launch-uri", LAUNCH_URI], dependencies=dependencies)
-
-        self.assertEqual(result, 0)
-        self.assertEqual(len(servers), 1)
-        self.assertEqual(handoffs.created, 1)
-        self.assertEqual(sock.bound, ("127.0.0.1", 0))
-        self.assertTrue(sock.listened)
-        self.assertTrue(sock.closed)
-        self.assertEqual(events, ["jobs-shutdown", "handoffs-invalidated", "server-stopped"])
-        self.assertIn("127.0.0.1:43123", output.getvalue())
-        self.assertIn(ORIGIN, output.getvalue())
-        self.assertNotIn("sessionToken", output.getvalue())
-
-    def test_serve_starts_without_handoff_or_protocol_registry_access(self):
-        dependencies, events, output, sock, handoffs, servers = self._dependencies(auto_stop=True)
-        dependencies.open_url = lambda _url: self.fail("serve must not open a URL")
-
-        result = main(["serve"], dependencies=dependencies)
-
-        self.assertEqual(result, 0)
-        self.assertEqual(handoffs.created, 0)
-        self.assertEqual(events, ["jobs-shutdown", "handoffs-invalidated", "server-stopped"])
-        self.assertEqual(len(servers), 1)
-        self.assertTrue(sock.closed)
-        self.assertIn("127.0.0.1:43123", output.getvalue())
-        self.assertIn(ORIGIN, output.getvalue())
-
-    def test_shutdown_drains_jobs_and_invalidates_handoffs_before_server_stop(self):
-        events = []
-        jobs = FakeJobs(events)
-        handoffs = CountingHandoffs(events)
-        ticket = handoffs.create(time.time())
-
-        async def stop_server():
-            events.append("server-stop-requested")
-
-        import asyncio
-
-        asyncio.run(_shutdown_agent_services(jobs, handoffs, stop_server))
-
-        self.assertEqual(
-            events,
-            ["jobs-shutdown", "handoffs-invalidated", "server-stop-requested"],
-        )
-        with self.assertRaises(AgentError) as raised:
-            handoffs.exchange(ticket, ORIGIN, time.time())
-        self.assertEqual(raised.exception.code, "HANDOFF_INVALID")
 
 
 if __name__ == "__main__":

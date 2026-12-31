@@ -1,4 +1,7 @@
-import type { PrintAgentSession } from "./agent.js";
+import {
+  normalizePrintAgentApiUrl,
+  type PrintAgentConnection,
+} from "./agent.js";
 import type {
   ImageMetadata,
   PreviewResult,
@@ -40,9 +43,13 @@ export class PrintApiError extends Error {
 }
 
 export interface PrintApi {
-  openImage(): Promise<ImageMetadata | null>;
+  uploadImage(file: File): Promise<ImageMetadata>;
   getImageMetadata(imageId: string): Promise<ImageMetadata>;
-  renderPreview(imageId: string, settings: PrintSettings): Promise<PreviewResult>;
+  renderPreview(
+    imageId: string,
+    settings: PrintSettings,
+    softProof: boolean,
+  ): Promise<PreviewResult>;
   listPrinters(): Promise<PrinterSummary[]>;
   getPrinterCapabilities(printerName: string): Promise<PrinterCapabilities>;
   getPrinterSettings(printerName: string): Promise<PrintSettings>;
@@ -191,27 +198,15 @@ function requiredSegment(value: string, description: string): string {
   return encodeURIComponent(value);
 }
 
-function getApiBaseUrl(session: PrintAgentSession): string {
-  let url: URL;
-  try {
-    url = new URL(session.apiBaseUrl);
-  } catch {
-    throw new TypeError("Print Agent session must use its established loopback API URL");
-  }
+function getApiBaseUrl(connection: PrintAgentConnection): string {
   if (
-    url.protocol !== "http:" ||
-    url.hostname !== "127.0.0.1" ||
-    !url.port ||
-    url.pathname !== "/" ||
-    url.search ||
-    url.hash ||
-    url.username ||
-    url.password ||
-    !session.sessionToken
+    !connection ||
+    typeof connection.connectionToken !== "string" ||
+    connection.connectionToken.length === 0
   ) {
-    throw new TypeError("Print Agent session must use its established loopback API URL");
+    throw new TypeError("Print Agent connection requires an API URL and connection token");
   }
-  return session.apiBaseUrl.replace(/\/$/, "");
+  return normalizePrintAgentApiUrl(connection.apiBaseUrl);
 }
 
 function readErrorDetails(body: unknown): {
@@ -244,14 +239,14 @@ async function readResponseBody(response: Response): Promise<unknown> {
 }
 
 export function createPrintApi(
-  session: PrintAgentSession,
+  connection: PrintAgentConnection,
   fetchImpl: typeof fetch = fetch,
 ): PrintApi {
-  const apiBaseUrl = getApiBaseUrl(session);
+  const apiBaseUrl = getApiBaseUrl(connection);
 
   async function request(path: string, init: RequestInit = {}): Promise<Response> {
     const headers = new Headers(init.headers);
-    headers.set("X-Session-Token", session.sessionToken);
+    headers.set("Authorization", `Bearer ${connection.connectionToken}`);
     if (init.body && typeof init.body === "string") {
       headers.set("Content-Type", "application/json");
     }
@@ -332,24 +327,27 @@ export function createPrintApi(
   }
 
   return {
-    async openImage() {
-      const response = await request("/api/dialogs/open-image", { method: "POST" });
-      if (response.status === 204) return null;
-      const body: unknown = await readResponseBody(response);
-      if (!isRecord(body) || !isString(body.id) || !body.id) {
-        throw new PrintApiError("The local Print Agent returned an invalid image selection.", {
-          status: response.status,
-          code: "INVALID_API_RESPONSE",
-          responseBody: body,
-        });
-      }
-      return getImageMetadata(body.id);
+    async uploadImage(file) {
+      const uploaded = await json(
+        "/api/images",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "X-Photo-Filename": encodeURIComponent(file.name),
+          },
+          body: file,
+        },
+        (value): value is { id: string } =>
+          isRecord(value) && isString(value.id) && value.id.length > 0,
+      );
+      return getImageMetadata(uploaded.id);
     },
     getImageMetadata,
-    renderPreview(imageId, printSettings) {
+    renderPreview(imageId, settings, softProof) {
       return json(
         `/api/images/${requiredSegment(imageId, "Image ID")}/preview`,
-        { method: "POST", body: JSON.stringify(printSettings) },
+        { method: "POST", body: JSON.stringify({ settings, softProof }) },
         isPreviewResult,
       );
     },
