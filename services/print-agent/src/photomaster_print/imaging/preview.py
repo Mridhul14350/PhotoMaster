@@ -10,7 +10,7 @@ from PIL import Image, ImageOps
 
 from ..errors import AgentError
 from ..images import ImageStore
-from ..models import FitMode, PreviewResult, PrintSettings
+from ..models import CropRect, FitMode, PreviewResult, PrintSettings
 
 
 _MM_PER_INCH = 25.4
@@ -24,9 +24,13 @@ def compose_print_page(
     image: Image.Image,
     settings: PrintSettings,
     dpi: tuple[int, int],
+    crop: CropRect | None = None,
 ) -> Image.Image:
     _page_layout(image.size, settings, dpi)
     oriented = ImageOps.exif_transpose(image)
+    if crop is not None:
+        bounds = validate_crop(crop, oriented.size)
+        oriented = oriented.crop(bounds)
     page_width, page_height, target_width, target_height, ppi = _page_layout(
         oriented.size,
         settings,
@@ -65,12 +69,17 @@ class PreviewRenderer:
         image_id: str,
         settings: PrintSettings,
         soft_proof: bool,
+        crop: CropRect | None = None,
     ) -> PreviewResult:
         path = self._image_store.get_local_path(image_id)
         dpi = _preview_dpi(settings)
         try:
             with Image.open(path) as image:
-                page = compose_print_page(image, settings, dpi)
+                page = (
+                    compose_print_page(image, settings, dpi)
+                    if crop is None
+                    else compose_print_page(image, settings, dpi, crop)
+                )
         except AgentError:
             raise
         except (OSError, ValueError, TypeError) as error:
@@ -86,7 +95,10 @@ class PreviewRenderer:
         page.save(output, format="PNG")
 
         canonical_settings = json.dumps(
-            settings.to_dict(),
+            {
+                "settings": settings.to_dict(),
+                "crop": crop.to_dict() if crop is not None else None,
+            } if crop is not None else settings.to_dict(),
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=False,
@@ -104,6 +116,28 @@ class PreviewRenderer:
             settings_revision=hashlib.sha256(canonical_settings).hexdigest(),
             soft_proof_applied=False,
         )
+
+
+def validate_crop(crop: CropRect, image_size: tuple[int, int]) -> tuple[float, float, float, float]:
+    values = (crop.x, crop.y, crop.width, crop.height)
+    if any(
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        for value in values
+    ):
+        raise AgentError("INVALID_CROP", "The crop rectangle is invalid.", 400)
+    x, y, width, height = (float(value) for value in values)
+    if (
+        x < 0
+        or y < 0
+        or width <= 0
+        or height <= 0
+        or x + width > image_size[0]
+        or y + height > image_size[1]
+    ):
+        raise AgentError("INVALID_CROP", "The crop rectangle must stay inside the oriented photo.", 400)
+    return x, y, x + width, y + height
 
 
 def _page_layout(

@@ -70,6 +70,14 @@ class ImageMetadata(JsonModel):
     embedded_profile_name: str | None
 
 
+@dataclass(frozen=True)
+class CropRect(JsonModel):
+    x: float
+    y: float
+    width: float
+    height: float
+
+
 @dataclass
 class PrintOption(JsonModel):
     id: str

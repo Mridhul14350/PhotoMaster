@@ -14,6 +14,7 @@ from .images import ImageStore
 from .imaging import preview
 from .models import (
     ColorOwner,
+    CropRect,
     FitMode,
     PrintJob,
     PrintJobStatus,
@@ -43,13 +44,18 @@ class JobService:
         self._lock = threading.RLock()
         self._jobs: dict[str, PrintJob] = {}
         self._cancel_events: dict[str, threading.Event] = {}
-        self._job_details: dict[str, tuple[str, PrintSettings, str]] = {}
+        self._job_details: dict[str, tuple[str, PrintSettings, str, CropRect | None]] = {}
         self._log_persistence_failures: dict[str, str] = {}
         self._active_job_id: str | None = None
         self._worker: threading.Thread | None = None
         self._shutting_down = False
 
-    def create(self, image_id: str, settings: PrintSettings) -> PrintJob:
+    def create(
+        self,
+        image_id: str,
+        settings: PrintSettings,
+        crop: CropRect | None = None,
+    ) -> PrintJob:
         with self._lock:
             if self._shutting_down:
                 raise AgentError(
@@ -67,6 +73,8 @@ class JobService:
                     )
 
         metadata = self._image_store.get_metadata(image_id)
+        if crop is not None:
+            preview.validate_crop(crop, (metadata.width_px, metadata.height_px))
         image_path = self._image_store.get_local_path(image_id)
         paper_name = self._validate_settings(settings)
         job_id = uuid.uuid4().hex
@@ -91,11 +99,11 @@ class JobService:
                     )
             self._jobs[job_id] = job
             self._cancel_events[job_id] = cancelled
-            self._job_details[job_id] = (metadata.file_name, settings, paper_name)
+            self._job_details[job_id] = (metadata.file_name, settings, paper_name, crop)
             self._active_job_id = job_id
             worker = threading.Thread(
                 target=self._run_job,
-                args=(job_id, image_path, settings, cancelled, ready),
+                args=(job_id, image_path, settings, cancelled, ready, crop),
                 name="photomaster-print-job",
                 daemon=False,
             )
@@ -204,6 +212,7 @@ class JobService:
         settings: PrintSettings,
         cancelled: threading.Event,
         ready: threading.Event,
+        crop: CropRect | None,
     ) -> None:
         ready.wait()
         submission_started = False
@@ -223,7 +232,7 @@ class JobService:
                     terminal_status = PrintJobStatus.CANCELLED
                 else:
                     with Image.open(image_path) as source:
-                        page = preview.compose_print_page(source, settings, dpi)
+                        page = preview.compose_print_page(source, settings, dpi, crop)
                     if cancelled.is_set():
                         terminal_status = PrintJobStatus.CANCELLED
                     else:
@@ -292,7 +301,7 @@ class JobService:
             ):
                 return
             job.can_cancel = False
-            image_file_name, settings, paper_name = self._job_details[job_id]
+            image_file_name, settings, paper_name, _crop = self._job_details[job_id]
 
         try:
             self._store.add_print_log(

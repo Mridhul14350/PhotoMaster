@@ -11,6 +11,7 @@ import {
 } from "./agent.js";
 import type {
   ImageMetadata,
+  CropRect,
   PreviewResult,
   PrintJob,
   PrintLogEntry,
@@ -28,12 +29,13 @@ type BatchPhoto = {
   id: number;
   file: File;
   image: ImageMetadata | null;
+  crop: CropRect | null;
   status: "pending" | "uploading" | "ready" | "queued" | "printing" | "completed" | "failed";
   error: string;
 };
 
-const previewKey = (settings: PrintSettings, softProof: boolean) =>
-  JSON.stringify({ settings, softProof });
+const previewKey = (settings: PrintSettings, softProof: boolean, crop: CropRect | null) =>
+  JSON.stringify({ settings, softProof, crop });
 const paperOrientation = (settings: PrintSettings): PaperOrientation =>
   settings.widthMm > settings.heightMm ? "landscape" : "portrait";
 
@@ -94,6 +96,8 @@ export function PrintStudio() {
   const photoFileRef = useRef<HTMLInputElement>(null);
   const photoIdRef = useRef(0);
   const batchBusyRef = useRef(false);
+  const activePhoto = photos.find((photo) => photo.image?.id === image?.id);
+  const activeCrop = activePhoto?.crop ?? null;
 
   const connectWithConnection = useCallback(async (connectionDetails: PrintAgentConnection) => {
     const attempt = ++attemptId.current;
@@ -176,10 +180,10 @@ export function PrintStudio() {
   useEffect(() => {
     if (!api || !image || !settings) return;
     let active = true;
-    const signature = previewKey(settings, softProof);
+    const signature = previewKey(settings, softProof, activeCrop);
     setPreviewPending(true);
     setPreviewError("");
-    void api.renderPreview(image.id, settings, softProof)
+    void api.renderPreview(image.id, settings, softProof, activeCrop ?? undefined)
       .then((result) => {
         if (!active) return;
         setPreview(result);
@@ -195,7 +199,7 @@ export function PrintStudio() {
     return () => {
       active = false;
     };
-  }, [api, image, settings, softProof]);
+  }, [api, image, settings, softProof, activeCrop]);
 
   useEffect(() => {
     if (!api || !job || (job.status !== "queued" && job.status !== "printing")) return;
@@ -281,7 +285,13 @@ export function PrintStudio() {
         try {
           const uploaded = await api.uploadImage(item.file);
           setPhotos((current) => current.map((photo) =>
-            photo.id === item.id ? { ...photo, image: uploaded, status: "ready", error: "" } : photo
+            photo.id === item.id ? {
+              ...photo,
+              image: uploaded,
+              crop: { x: 0, y: 0, width: uploaded.widthPx, height: uploaded.heightPx },
+              status: "ready",
+              error: "",
+            } : photo
           ));
           if (selectFirstUploadedImage) {
             selectFirstUploadedImage = false;
@@ -312,6 +322,7 @@ export function PrintStudio() {
       id: ++photoIdRef.current,
       file,
       image: null,
+      crop: null,
       status: "pending",
       error: "",
     }));
@@ -380,7 +391,7 @@ export function PrintStudio() {
     !!preview &&
     !!settings &&
     !previewPending &&
-    previewSettingsKey === previewKey(settings, softProof);
+    previewSettingsKey === previewKey(settings, softProof, activeCrop);
   const canPrint =
     connection === "connected" &&
     !!api &&
@@ -396,6 +407,28 @@ export function PrintStudio() {
     !batchBusy &&
     photos.some((photo) => photo.status === "ready") &&
     currentPreview;
+
+  const changeCrop = (change: (crop: CropRect, image: ImageMetadata) => CropRect) => {
+    if (!activePhoto?.image || !activePhoto.crop || batchBusyRef.current) return;
+    const selectedImage = activePhoto.image;
+    setPhotos((current) => current.map((photo) =>
+      photo.id === activePhoto.id
+        ? { ...photo, crop: change(photo.crop ?? activePhoto.crop!, selectedImage) }
+        : photo
+    ));
+  };
+  const moveCrop = (dx: number, dy: number) => changeCrop((crop, source) => ({
+    ...crop,
+    x: Math.max(0, Math.min(source.widthPx - crop.width, crop.x + dx)),
+    y: Math.max(0, Math.min(source.heightPx - crop.height, crop.y + dy)),
+  }));
+  const resizeCrop = (factor: number) => changeCrop((crop, source) => {
+    const width = Math.max(1, Math.min(source.widthPx, crop.width * factor));
+    const height = Math.max(1, Math.min(source.heightPx, crop.height * factor));
+    const x = Math.max(0, Math.min(source.widthPx - width, crop.x + (crop.width - width) / 2));
+    const y = Math.max(0, Math.min(source.heightPx - height, crop.y + (crop.height - height) / 2));
+    return { x, y, width, height };
+  });
 
   const runBatch = async (photoIds: number[]) => {
     if (!api || !settings || !image || !currentPreview || batchBusyRef.current) return;
@@ -413,16 +446,20 @@ export function PrintStudio() {
               item.id === id ? { ...item, status: "uploading", error: "" } : item
             ));
             const uploaded = await api.uploadImage(photo.file);
-            photo = { ...photo, image: uploaded };
+            photo = {
+              ...photo,
+              image: uploaded,
+              crop: photo.crop ?? { x: 0, y: 0, width: uploaded.widthPx, height: uploaded.heightPx },
+            };
             setPhotos((current) => current.map((item) =>
-              item.id === id ? { ...item, image: uploaded, status: "queued", error: "" } : item
+              item.id === id ? { ...item, image: uploaded, crop: photo!.crop, status: "queued", error: "" } : item
             ));
           } else {
             setPhotos((current) => current.map((item) =>
               item.id === id ? { ...item, status: "queued", error: "" } : item
             ));
           }
-          const created = await api.createPrintJob(photo.image!.id, settings);
+          const created = await api.createPrintJob(photo.image!.id, settings, photo.crop ?? undefined);
           setJob(created);
           let latest = created;
           while (latest.status === "queued" || latest.status === "printing") {
@@ -473,7 +510,13 @@ export function PrintStudio() {
     try {
       const uploaded = await api.uploadImage(photo.file);
       setPhotos((current) => current.map((item) =>
-        item.id === id ? { ...item, image: uploaded, status: "ready", error: "" } : item
+        item.id === id ? {
+          ...item,
+          image: uploaded,
+          crop: { x: 0, y: 0, width: uploaded.widthPx, height: uploaded.heightPx },
+          status: "ready",
+          error: "",
+        } : item
       ));
       setImage(uploaded);
       setPreview(null);
@@ -710,6 +753,25 @@ export function PrintStudio() {
                   </button>
                 </div>
               )}
+            </section>
+          )}
+          {activePhoto?.image && activeCrop && (
+            <section className="print-crop-controls" aria-label={`Crop controls for ${activePhoto.file.name}`}>
+              <h3>Crop · {activePhoto.file.name}</h3>
+              <p>
+                Oriented source pixels: x {activeCrop.x.toFixed(1)}, y {activeCrop.y.toFixed(1)},
+                {" "}width {activeCrop.width.toFixed(1)}, height {activeCrop.height.toFixed(1)}
+              </p>
+              <div role="group" aria-label="Move crop">
+                <button type="button" className="secondary small-button" onClick={() => moveCrop(0, -20)} disabled={batchBusy}>Move crop up</button>
+                <button type="button" className="secondary small-button" onClick={() => moveCrop(-20, 0)} disabled={batchBusy}>Move crop left</button>
+                <button type="button" className="secondary small-button" onClick={() => moveCrop(20, 0)} disabled={batchBusy}>Move crop right</button>
+                <button type="button" className="secondary small-button" onClick={() => moveCrop(0, 20)} disabled={batchBusy}>Move crop down</button>
+              </div>
+              <div role="group" aria-label="Resize crop">
+                <button type="button" className="secondary small-button" onClick={() => resizeCrop(0.9)} disabled={batchBusy}>Crop in</button>
+                <button type="button" className="secondary small-button" onClick={() => resizeCrop(1.1)} disabled={batchBusy}>Crop out</button>
+              </div>
             </section>
           )}
           <div className={`print-paper-stage${softProof ? " is-soft-proof" : ""}`}>

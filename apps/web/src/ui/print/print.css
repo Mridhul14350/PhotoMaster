@@ -360,6 +360,33 @@
   margin-top: 6px;
 }
 
+.print-crop-controls {
+  display: grid;
+  gap: 8px;
+  margin-top: 16px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+}
+
+.print-crop-controls h3,
+.print-crop-controls p {
+  margin: 0;
+  font-size: 13px;
+}
+
+.print-crop-controls [role="group"] {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.print-crop-controls button:focus-visible,
+.print-batch button:focus-visible {
+  outline: 2px solid var(--focus, var(--ink));
+  outline-offset: 2px;
+}
+
 .print-batch-choice {
   display: block;
   padding: 10px;

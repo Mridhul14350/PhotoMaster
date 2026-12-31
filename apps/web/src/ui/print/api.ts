@@ -4,6 +4,7 @@ import {
 } from "./agent.js";
 import type {
   ImageMetadata,
+  CropRect,
   PreviewResult,
   PrintJob,
   PrintLogEntry,
@@ -49,6 +50,7 @@ export interface PrintApi {
     imageId: string,
     settings: PrintSettings,
     softProof: boolean,
+    crop?: CropRect,
   ): Promise<PreviewResult>;
   listPrinters(): Promise<PrinterSummary[]>;
   getPrinterCapabilities(printerName: string): Promise<PrinterCapabilities>;
@@ -56,7 +58,7 @@ export interface PrintApi {
   savePrinterSettings(printerName: string, settings: PrintSettings): Promise<void>;
   listProfiles(): Promise<Profile[]>;
   importProfile(file: File): Promise<Profile>;
-  createPrintJob(imageId: string, settings: PrintSettings): Promise<PrintJob>;
+  createPrintJob(imageId: string, settings: PrintSettings, crop?: CropRect): Promise<PrintJob>;
   getPrintJob(jobId: string): Promise<PrintJob>;
   cancelPrintJob(jobId: string): Promise<PrintJob>;
   listPresets(): Promise<PrintPreset[]>;
@@ -347,10 +349,10 @@ export function createPrintApi(
       return getImageMetadata(uploaded.id);
     },
     getImageMetadata,
-    renderPreview(imageId, settings, softProof) {
+    renderPreview(imageId, settings, softProof, crop) {
       return json(
         `/api/images/${requiredSegment(imageId, "Image ID")}/preview`,
-        { method: "POST", body: JSON.stringify({ settings, softProof }) },
+        { method: "POST", body: JSON.stringify({ settings, softProof, ...(crop ? { crop } : {}) }) },
         isPreviewResult,
       );
     },
@@ -393,12 +395,12 @@ export function createPrintApi(
       body.set("file", file);
       return json("/api/profiles", { method: "POST", body }, isProfile);
     },
-    createPrintJob(imageId, printSettings) {
+    createPrintJob(imageId, printSettings, crop) {
       return json(
         "/api/print/jobs",
         {
           method: "POST",
-          body: JSON.stringify({ imageId, settings: printSettings }),
+          body: JSON.stringify({ imageId, settings: printSettings, ...(crop ? { crop } : {}) }),
         },
         isPrintJob,
       );

@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from photomaster_print.errors import AgentError
 from photomaster_print.models import (
     ColorOwner,
+    CropRect,
     FitMode,
     ImageMetadata,
     PaperSizeOption,
@@ -138,8 +139,8 @@ class FakePreviews:
     def __init__(self):
         self.calls = []
 
-    def render(self, image_id, settings, soft_proof):
-        self.calls.append(("render", image_id, settings, soft_proof))
+    def render(self, image_id, settings, soft_proof, crop=None):
+        self.calls.append(("render", image_id, settings, soft_proof, crop))
         return PREVIEW
 
 
@@ -147,8 +148,8 @@ class FakeJobs:
     def __init__(self):
         self.calls = []
 
-    def create(self, image_id, settings):
-        self.calls.append(("create", image_id, settings))
+    def create(self, image_id, settings, crop=None):
+        self.calls.append(("create", image_id, settings, crop))
         return JOB
 
     def get(self, job_id):
@@ -261,7 +262,27 @@ class PrintApiTests(unittest.TestCase):
         self.assertFalse(response.json()["softProofApplied"])
         self.assertIn("not applied", response.json()["warnings"][0])
         self.assertEqual(self.application.previews.calls[0][3], True)
+        self.assertIsNone(self.application.previews.calls[0][4])
         self.assertNotIn(self.token, response.text)
+
+    def test_preview_and_job_routes_forward_the_crop_rectangle(self):
+        crop = {"x": 20, "y": 30, "width": 600, "height": 900}
+        preview = self.client.post(
+            f"/api/images/{IMAGE.id}/preview",
+            headers=self.headers,
+            json={"settings": SETTINGS.to_dict(), "softProof": False, "crop": crop},
+        )
+        job = self.client.post(
+            "/api/print/jobs",
+            headers=self.headers,
+            json={"imageId": IMAGE.id, "settings": SETTINGS.to_dict(), "crop": crop},
+        )
+
+        self.assertEqual(preview.status_code, 200)
+        self.assertEqual(job.status_code, 200)
+        expected = CropRect(20, 30, 600, 900)
+        self.assertEqual(self.application.previews.calls[0][4], expected)
+        self.assertEqual(self.application.jobs.calls[0][3], expected)
 
     def test_printer_routes_encode_names_and_save_settings_with_empty_204(self):
         printers = self.client.get("/api/printers", headers=self.headers)

@@ -10,6 +10,8 @@ export type ImageMetadata = {
   embeddedProfileName: string | null;
 };
 
+export type CropRect = { x: number; y: number; width: number; height: number };
+
 export type PrintSettings = {
   printerName: string;
   paperSizeId: string;

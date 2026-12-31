@@ -256,6 +256,43 @@ test("quality uses semantic labels only when the driver reports them", async ({ 
   );
 });
 
+test("crop state is independent per photo and the preview crop is submitted", async ({ page }) => {
+  const requests = await fakeLoopback(page);
+  await page.goto("/print-studio/");
+  await connectWithConfiguredAgent(page);
+  await choosePhotos(page, [
+    { name: "first.jpg", mimeType: "image/jpeg", buffer: Buffer.from("first photo") },
+    { name: "second.jpg", mimeType: "image/jpeg", buffer: Buffer.from("second photo") },
+  ]);
+  await expect(page.locator(".print-batch-status")).toHaveText(["ready", "ready"]);
+
+  await page.getByRole("button", { name: "Crop in" }).click();
+  const rows = page.locator(".print-batch li");
+  await rows.nth(1).locator(".print-batch-photo").click();
+  await page.getByRole("button", { name: "Crop in" }).click();
+  await page.getByRole("button", { name: "Move crop right" }).click();
+  await rows.nth(0).locator(".print-batch-photo").click();
+  await expect(page.getByText(/width 1080\.0/)).toBeVisible();
+  const previewCrops = Object.fromEntries(requests
+    .filter((request) => request.url.endsWith("/preview"))
+    .map((request) => [
+      request.url.split("/")[3],
+      JSON.parse(request.body).crop,
+    ]));
+  expect(previewCrops["synthetic-image-1"]).toEqual({ x: 60, y: 90, width: 1080, height: 1620 });
+  expect(previewCrops["synthetic-image-2"]).toEqual({ x: 80, y: 90, width: 1080, height: 1620 });
+
+  await page.getByRole("button", { name: "Print photos one per page" }).click();
+  await expect(page.locator(".print-batch-status")).toHaveText(["completed", "completed"]);
+  const submittedCrops = requests
+    .filter((request) => request.url === "/api/print/jobs" && request.method === "POST")
+    .map((request) => JSON.parse(request.body).crop);
+  expect(submittedCrops).toEqual([
+    previewCrops["synthetic-image-1"],
+    previewCrops["synthetic-image-2"],
+  ]);
+});
+
 test("header opens the public Print Studio and marks the current page", async ({ page }) => {
   await page.goto("/");
   await page.getByRole("link", { name: "Print Studio" }).click();

@@ -14,6 +14,7 @@ from photomaster_print.images import ImageStore
 from photomaster_print.imaging.preview import PreviewRenderer, compose_print_page
 from photomaster_print.models import (
     ColorOwner,
+    CropRect,
     FitMode,
     PrintSettings,
     RenderingIntent,
@@ -69,6 +70,41 @@ class PrintPageCompositionTests(unittest.TestCase):
         self.assertEqual(page.getpixel((50, 750)), (255, 255, 255))
         self.assertEqual(page.getpixel((500, 750)), (255, 0, 0))
         self.assertAlmostEqual(page.info["ppi"], 40 / (150 / 25.4))
+
+    def test_crop_is_applied_in_oriented_source_coordinates(self):
+        source = Image.new("RGB", (4, 2), "red")
+        for x in range(2, 4):
+            for y in range(2):
+                source.putpixel((x, y), (0, 0, 255))
+        exif = Image.Exif()
+        exif[274] = 6
+        source.info["exif"] = exif.tobytes()
+
+        page = compose_print_page(
+            source,
+            _settings(),
+            (254, 254),
+            crop=CropRect(0, 2, 2, 2),
+        )
+
+        self.assertEqual(page.size, (1000, 1500))
+        self.assertEqual(page.getpixel((500, 750)), (0, 0, 255))
+
+    def test_crop_bounds_are_checked_against_oriented_dimensions(self):
+        source = Image.new("RGB", (4, 2), "red")
+        exif = Image.Exif()
+        exif[274] = 6
+        source.info["exif"] = exif.tobytes()
+
+        with self.assertRaises(AgentError) as raised:
+            compose_print_page(
+                source,
+                _settings(),
+                (254, 254),
+                CropRect(0, 3, 2, 2),
+            )
+
+        self.assertEqual(raised.exception.code, "INVALID_CROP")
 
     def test_fit_preserves_aspect_and_centres_image_on_exact_physical_page(self):
         source = Image.new("RGB", (40, 20), "red")

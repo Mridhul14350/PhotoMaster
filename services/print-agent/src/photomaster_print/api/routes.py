@@ -14,6 +14,7 @@ from ..errors import AgentError
 from ..images import MAX_FILE_BYTES
 from ..models import (
     ColorOwner,
+    CropRect,
     FitMode,
     PrintSettings,
     RenderingIntent,
@@ -104,6 +105,24 @@ def _parse_settings(value: Any) -> PrintSettings:
     )
 
 
+def _parse_crop(value: Any) -> CropRect | None:
+    if value is None:
+        return None
+    message = "The crop rectangle is invalid."
+    payload = _object(value, message)
+    if set(payload) != {"x", "y", "width", "height"}:
+        raise AgentError("INVALID_CROP", message, 400)
+    numbers = (payload["x"], payload["y"], payload["width"], payload["height"])
+    if any(
+        isinstance(number, bool)
+        or not isinstance(number, (int, float))
+        or not math.isfinite(number)
+        for number in numbers
+    ):
+        raise AgentError("INVALID_CROP", message, 400)
+    return CropRect(*(float(number) for number in numbers))
+
+
 def create_router(application: AgentApplication) -> APIRouter:
     router = APIRouter()
 
@@ -156,14 +175,18 @@ def create_router(application: AgentApplication) -> APIRouter:
     @router.post("/api/images/{image_id:path}/preview")
     async def preview(image_id: str, request: Request) -> dict[str, Any]:
         payload = _object(await _json_body(request), "The preview request is invalid.")
-        if set(payload) != {"settings", "softProof"} or not isinstance(payload["softProof"], bool):
+        if (
+            set(payload) not in ({"settings", "softProof"}, {"settings", "softProof", "crop"})
+            or not isinstance(payload["softProof"], bool)
+        ):
             raise AgentError("INVALID_PREVIEW_REQUEST", "The preview request is invalid.", 400)
         settings = _parse_settings(payload["settings"])
+        crop = _parse_crop(payload.get("crop"))
+        preview_arguments = (image_id, settings, payload["softProof"])
         result = await run_in_threadpool(
             application.previews.render,
-            image_id,
-            settings,
-            payload["softProof"],
+            *preview_arguments,
+            *(() if crop is None else (crop,)),
         )
         return result.to_dict()
 
@@ -214,15 +237,17 @@ def create_router(application: AgentApplication) -> APIRouter:
     async def create_job(request: Request) -> dict[str, Any]:
         payload = _object(await _json_body(request), "The print-job request is invalid.")
         if (
-            set(payload) != {"imageId", "settings"}
+            set(payload) not in ({"imageId", "settings"}, {"imageId", "settings", "crop"})
             or not isinstance(payload["imageId"], str)
             or not payload["imageId"]
         ):
             raise AgentError("INVALID_PRINT_JOB_REQUEST", "The print-job request is invalid.", 400)
+        crop = _parse_crop(payload.get("crop"))
+        job_arguments = (payload["imageId"], _parse_settings(payload["settings"]))
         job = await run_in_threadpool(
             application.jobs.create,
-            payload["imageId"],
-            _parse_settings(payload["settings"]),
+            *job_arguments,
+            *(() if crop is None else (crop,)),
         )
         return job.to_dict()
 
