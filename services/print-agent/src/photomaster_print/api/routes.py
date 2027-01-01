@@ -21,6 +21,7 @@ from ..models import (
     SheetLayout,
     RenderingIntent,
 )
+from ..printers.base import high_speed_selection_supported
 
 
 def _error(code: str, message: str, status: int) -> JSONResponse:
@@ -186,6 +187,26 @@ def _parse_sheet(value: Any) -> SheetLayout:
     return SheetLayout(photo_size_id, photos_per_page)
 
 
+async def _validate_preview_high_speed(
+    application: AgentApplication,
+    settings: PrintSettings,
+) -> None:
+    if settings.high_speed is None:
+        return
+    capabilities = await run_in_threadpool(
+        application.printers.get_capabilities,
+        settings.printer_name,
+        settings.paper_size_id,
+        settings.media_type_id,
+    )
+    if not high_speed_selection_supported(capabilities, settings):
+        raise AgentError(
+            "UNSUPPORTED_PRINT_SETTINGS",
+            "High speed / bidirectional printing is not supported for the selected paper and media.",
+            400,
+        )
+
+
 def create_router(application: AgentApplication) -> APIRouter:
     router = APIRouter()
 
@@ -257,12 +278,16 @@ def create_router(application: AgentApplication) -> APIRouter:
         if set(payload) == {"settings", "softProof", "photos", "sheet"} and isinstance(
             payload["softProof"], bool
         ):
+            photos = _parse_photos(payload["photos"])
+            settings = _parse_settings(payload["settings"])
+            sheet = _parse_sheet(payload["sheet"])
+            await _validate_preview_high_speed(application, settings)
             result = await run_in_threadpool(
                 application.previews.render_sheet,
-                _parse_photos(payload["photos"]),
-                _parse_settings(payload["settings"]),
+                photos,
+                settings,
                 payload["softProof"],
-                _parse_sheet(payload["sheet"]),
+                sheet,
             )
             return result.to_dict()
         if (
@@ -272,6 +297,7 @@ def create_router(application: AgentApplication) -> APIRouter:
             raise AgentError("INVALID_PREVIEW_REQUEST", "The preview request is invalid.", 400)
         settings = _parse_settings(payload["settings"])
         crop = _parse_crop(payload.get("crop"))
+        await _validate_preview_high_speed(application, settings)
         preview_arguments = (image_id, settings, payload["softProof"])
         result = await run_in_threadpool(
             application.previews.render,

@@ -1,6 +1,7 @@
 import asyncio
 import threading
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import quote
 
@@ -12,6 +13,7 @@ from photomaster_print.models import (
     ColorOwner,
     CropRect,
     FitMode,
+    HighSpeedCapability,
     ImageMetadata,
     PaperSizeOption,
     PreviewResult,
@@ -104,6 +106,7 @@ class FakePrinters:
         self.calls = []
         self.saved = []
         self.capability_contexts = []
+        self.capabilities = CAPABILITIES
         self.list_error = False
 
     def list_printers(self):
@@ -115,7 +118,7 @@ class FakePrinters:
     def get_capabilities(self, printer_name, paper_size_id=None, media_type_id=None):
         self.calls.append(("get_capabilities", printer_name))
         self.capability_contexts.append((paper_size_id, media_type_id))
-        return CAPABILITIES
+        return self.capabilities
 
     def get_settings(self, printer_name):
         self.calls.append(("get_settings", printer_name))
@@ -278,6 +281,10 @@ class PrintApiTests(unittest.TestCase):
     def test_high_speed_override_is_carried_through_preview_and_job_settings(self):
         settings = SETTINGS.to_dict()
         settings["highSpeed"] = True
+        self.application.printers.capabilities = replace(
+            CAPABILITIES,
+            high_speed=HighSpeedCapability("high-speed-on", "high-speed-off", False),
+        )
 
         preview = self.client.post(
             f"/api/images/{IMAGE.id}/preview",
@@ -294,6 +301,47 @@ class PrintApiTests(unittest.TestCase):
         self.assertEqual(job.status_code, 200)
         self.assertTrue(self.application.previews.calls[0][2].high_speed)
         self.assertTrue(self.application.jobs.calls[0][2].high_speed)
+
+    def test_single_preview_rejects_unsupported_high_speed_before_render(self):
+        settings = SETTINGS.to_dict()
+        settings["highSpeed"] = True
+
+        response = self.client.post(
+            f"/api/images/{IMAGE.id}/preview",
+            headers=self.headers,
+            json={"settings": settings, "softProof": False},
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"]["code"], "UNSUPPORTED_PRINT_SETTINGS")
+        self.assertEqual(self.application.previews.calls, [])
+        self.assertEqual(
+            self.application.printers.capability_contexts,
+            [(SETTINGS.paper_size_id, SETTINGS.media_type_id)],
+        )
+
+    def test_sheet_preview_rejects_unsupported_high_speed_before_render(self):
+        settings = SETTINGS.to_dict()
+        settings["highSpeed"] = True
+
+        response = self.client.post(
+            f"/api/images/{IMAGE.id}/preview",
+            headers=self.headers,
+            json={
+                "settings": settings,
+                "softProof": False,
+                "photos": [{"imageId": IMAGE.id}],
+                "sheet": {"photoSizeId": "35x45"},
+            },
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"]["code"], "UNSUPPORTED_PRINT_SETTINGS")
+        self.assertEqual(self.application.previews.calls, [])
+        self.assertEqual(
+            self.application.printers.capability_contexts,
+            [(SETTINGS.paper_size_id, SETTINGS.media_type_id)],
+        )
 
     def test_preview_and_job_routes_forward_the_crop_rectangle(self):
         crop = {"x": 20, "y": 30, "width": 600, "height": 900}

@@ -103,6 +103,9 @@ class PrinterService:
             borderless_supported = borderless_selection_supported(capabilities, saved)
             high_speed_supported = high_speed_selection_supported(capabilities, saved)
             if not borderless_supported or not high_speed_supported:
+                if not high_speed_supported and saved.high_speed is not None:
+                    saved = replace(saved, high_speed=None)
+                    self.store.save_settings(selected_name, saved)
                 return replace(
                     saved,
                     borderless=saved.borderless if borderless_supported else False,

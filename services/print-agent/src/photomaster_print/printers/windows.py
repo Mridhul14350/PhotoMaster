@@ -866,7 +866,7 @@ def _apply_print_ticket_option(
         merged_ticket = _stream_bytes(result_stream, ole32, kernel32, ctypes, wintypes)
         merged_root = ElementTree.fromstring(merged_ticket)
         merged_namespaces = _xml_namespaces(merged_ticket)
-        if not _feature_option(
+        if require_borderless and not _feature_option(
             merged_root,
             (_PRINT_SCHEMA_KEYWORDS, "PageBorderless"),
             (_PRINT_SCHEMA_KEYWORDS, "Borderless"),
@@ -884,14 +884,6 @@ def _apply_print_ticket_option(
             for feature in merged_root.iter()
         ):
             raise OSError("The printer did not retain the requested PrintTicket option.")
-        if require_borderless and not _feature_option(
-            merged_root,
-            (_PRINT_SCHEMA_KEYWORDS, "PageBorderless"),
-            (_PRINT_SCHEMA_KEYWORDS, "Borderless"),
-            merged_namespaces,
-        ):
-            raise OSError("The printer did not retain the requested borderless setting.")
-
         convert = prntvpt.PTConvertPrintTicketToDevMode
         convert.argtypes = [
             ctypes.c_void_p,

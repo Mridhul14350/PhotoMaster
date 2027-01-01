@@ -13,6 +13,7 @@ from photomaster_print.models import (
     BorderlessExpansionOption,
     ColorOwner,
     FitMode,
+    HighSpeedCapability,
     PaperSizeOption,
     PrintOption,
     PrintSettings,
@@ -163,14 +164,22 @@ class PrinterServiceTests(unittest.TestCase):
                 self.assertEqual(self.adapter.applied, [])
                 self.assertIsNone(self.store.get_settings("Photo Printer"))
 
-    def test_saved_high_speed_is_cleared_when_driver_no_longer_reports_support(self):
+    def test_unsupported_saved_high_speed_is_cleared_before_support_returns(self):
         saved = replace(SETTINGS)
         saved.high_speed = True
         self.store.save_settings("Photo Printer", saved)
 
         current = self.service.get_settings("Photo Printer")
+        stored = self.store.get_settings("Photo Printer")
+        self.adapter.capabilities = replace(
+            CAPABILITIES,
+            high_speed=HighSpeedCapability("high-speed-on", "high-speed-off", False),
+        )
+        refreshed = self.service.get_settings("Photo Printer")
 
         self.assertIsNone(current.high_speed)
+        self.assertIsNone(stored.high_speed)
+        self.assertIsNone(refreshed.high_speed)
 
     def test_high_speed_override_round_trips_local_settings(self):
         self.assertNotIn("highSpeed", SETTINGS.to_dict())

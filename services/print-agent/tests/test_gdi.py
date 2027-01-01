@@ -1,8 +1,10 @@
+import ctypes
 import tempfile
 import threading
 import time
 import unittest
 from dataclasses import replace
+from ctypes import wintypes
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -25,6 +27,7 @@ from photomaster_print.models import (
     RenderingIntent,
 )
 from photomaster_print.printers.gdi import GDIPrintAdapter
+from photomaster_print.printers.windows import _apply_print_ticket_option, _encode_ticket_option
 from photomaster_print.storage import StateStore
 
 
@@ -196,6 +199,53 @@ def _gdi_adapter():
 
 
 class GdiComposerIntegrationTests(unittest.TestCase):
+    def test_high_speed_ticket_application_does_not_require_borderless(self):
+        class NativeFunction:
+            def __init__(self, result):
+                self.result = result
+
+            def __call__(self, *args):
+                return self.result
+
+        native_api = SimpleNamespace(
+            PTMergeAndValidatePrintTicket=NativeFunction(0x00040001),
+            PTConvertPrintTicketToDevMode=NativeFunction(-1),
+        )
+        state = (
+            ctypes,
+            wintypes,
+            SimpleNamespace(),
+            native_api,
+            SimpleNamespace(),
+            1,
+            ctypes.c_void_p(1),
+        )
+        option_id = _encode_ticket_option(
+            ("urn:printer-vendor", "HighSpeedPrinting"),
+            ("urn:printer-vendor", "On"),
+        )
+        merged_ticket = b"""\
+            <psf:PrintTicket
+                xmlns:psf="http://schemas.microsoft.com/windows/2003/08/printing/printschemaframework"
+                xmlns:vendor="urn:printer-vendor">
+              <psf:Feature name="vendor:HighSpeedPrinting">
+                <psf:Option name="vendor:On" />
+              </psf:Feature>
+            </psf:PrintTicket>
+        """
+
+        with (
+            patch("photomaster_print.printers.windows.os.name", "nt"),
+            patch("photomaster_print.printers.windows._devmode_to_print_ticket_xml", return_value=b"<ticket/>"),
+            patch("photomaster_print.printers.windows._with_print_ticket_provider", return_value=state),
+            patch("photomaster_print.printers.windows._new_stream", side_effect=[1, 2, 3]),
+            patch("photomaster_print.printers.windows._stream_bytes", return_value=merged_ticket),
+            patch("photomaster_print.printers.windows._release_com_object"),
+            patch("photomaster_print.printers.windows._close_print_ticket_provider"),
+        ):
+            with self.assertRaisesRegex(OSError, "could not apply the requested PrintTicket setting"):
+                _apply_print_ticket_option("Photo Printer", object(), option_id)
+
     def test_applies_high_speed_only_as_an_explicit_job_override(self):
         calls = []
         printer = FakeWin32Print()
