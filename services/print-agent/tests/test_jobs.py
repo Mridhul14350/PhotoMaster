@@ -9,15 +9,19 @@ from PIL import Image
 
 from photomaster_print.errors import AgentError
 from photomaster_print.images import ImageStore
+from photomaster_print.imaging.preview import calculate_n_up_layout
 from photomaster_print.models import (
     ColorOwner,
+    CropRect,
     FitMode,
     PaperSizeOption,
     PrintJobStatus,
     PrintOption,
+    PrintPhoto,
     PrintSettings,
     PrinterCapabilities,
     RenderingIntent,
+    SheetLayout,
 )
 from photomaster_print.storage import StateStore
 from photomaster_print.jobs import JobService
@@ -161,6 +165,49 @@ class JobServiceTests(unittest.TestCase):
         self.assertEqual(logs[0].job_status, PrintJobStatus.COMPLETED)
         self.assertEqual(logs[0].image_file_name, "photo.png")
         self.assertEqual(logs[0].printer_name, SETTINGS.printer_name)
+
+    def test_n_up_job_submits_all_ordered_crops_as_one_paginated_job(self):
+        image_ids = []
+        for index, color in enumerate(("red", "green", "blue")):
+            path = self.image_path.parent / f"ordered-{index}.png"
+            Image.new("RGB", (20, 30), color).save(path)
+            image_ids.append(self.images.open_image(path).id)
+        photos = [PrintPhoto(image_id, CropRect(0, 0, 20, 30)) for image_id in image_ids]
+        self.adapter.submitted_pages = []
+
+        def submit_pages(pages, settings, progress, cancelled):
+            self.adapter.submitted_pages.extend(pages)
+            progress(95)
+
+        self.adapter.submit_pages = submit_pages
+        queued = self.service.create(
+            image_ids[0],
+            SETTINGS,
+            photos=photos,
+            sheet=SheetLayout("35x45", 1),
+        )
+        completed = self.wait_for_status(queued.id, PrintJobStatus.COMPLETED)
+
+        self.assertEqual(completed.status, PrintJobStatus.COMPLETED)
+        self.assertEqual(len(self.adapter.submitted_pages), 3)
+        layout = calculate_n_up_layout(
+            paper_width_mm=SETTINGS.width_mm,
+            paper_height_mm=SETTINGS.height_mm,
+            paper_size_id=SETTINGS.paper_size_id,
+            photo_width_mm=35,
+            photo_height_mm=45,
+            photo_count=3,
+            photos_per_sheet=1,
+        )
+        first = layout["placements"][0]
+        sample = (
+            round(first["x_mm"] / 25.4 * self.adapter.resolution[0]) + 2,
+            round(first["y_mm"] / 25.4 * self.adapter.resolution[1]) + 2,
+        )
+        self.assertEqual(
+            [page.getpixel(sample) for page in self.adapter.submitted_pages],
+            [(255, 0, 0), (0, 128, 0), (0, 0, 255)],
+        )
 
     def test_invalid_settings_never_reach_the_print_adapter(self):
         invalid = replace(SETTINGS, paper_size_id="unknown")

@@ -276,5 +276,119 @@ class PreviewRendererTests(unittest.TestCase):
         self.assertNotIn(str(self.source), raised.exception.message)
 
 
+class NUpLayoutTests(unittest.TestCase):
+    def test_n_up_uses_existing_sheet_defaults_and_order(self):
+        from photomaster_print.imaging.preview import calculate_n_up_layout
+
+        expected = calculate_n_up_layout(
+            paper_width_mm=101.6,
+            paper_height_mm=152.4,
+            paper_size_id='4x6',
+            photo_width_mm=35,
+            photo_height_mm=45,
+            photo_count=5,
+        )
+        self.assertEqual(expected['orientation'], 'landscape')
+        self.assertEqual(expected['style'], 'edge-to-edge')
+        self.assertEqual(expected['fill'], 'centred')
+        self.assertEqual(expected['capacity'], 8)
+        self.assertEqual(expected['photo_count'], 5)
+        self.assertEqual([item['index'] for item in expected['placements']], [0, 1, 2, 3, 4])
+        self.assertEqual(expected['pages'], 1)
+        self.assertAlmostEqual(expected['placements'][0]["x_mm"], 6.2)
+
+        overflow = calculate_n_up_layout(
+            paper_width_mm=101.6,
+            paper_height_mm=152.4,
+            paper_size_id="4x6",
+            photo_width_mm=35,
+            photo_height_mm=45,
+            photo_count=10,
+            photos_per_sheet=99,
+        )
+        self.assertEqual(overflow["photos_per_sheet"], 8)
+        self.assertEqual(overflow["pages"], 2)
+        self.assertEqual([item["index"] for item in overflow["placements"]], list(range(10)))
+        self.assertEqual([item["page"] for item in overflow["placements"]], [0] * 8 + [1] * 2)
+        four_per_page = calculate_n_up_layout(
+            paper_width_mm=101.6,
+            paper_height_mm=152.4,
+            paper_size_id="4x6",
+            photo_width_mm=35,
+            photo_height_mm=45,
+            photo_count=5,
+            photos_per_sheet=4,
+        )
+        self.assertEqual(four_per_page["pages"], 2)
+        self.assertEqual([item["page"] for item in four_per_page["placements"]], [0, 0, 0, 0, 1])
+
+        cut_marks = calculate_n_up_layout(
+            paper_width_mm=127,
+            paper_height_mm=177.8,
+            paper_size_id='5x7',
+            photo_width_mm=35,
+            photo_height_mm=45,
+            photo_count=1,
+        )
+        self.assertEqual(cut_marks['orientation'], 'portrait')
+        self.assertEqual(cut_marks['style'], 'cut-marks')
+        self.assertEqual(cut_marks['margin_mm'], 3)
+        self.assertEqual(cut_marks['gap_mm'], 3)
+
+    def test_n_up_composition_places_each_ordered_crop_and_creates_overflow_page(self):
+        from photomaster_print.imaging.preview import calculate_n_up_layout, compose_n_up_pages
+        from photomaster_print.models import SheetLayout
+
+        layout = calculate_n_up_layout(
+            paper_width_mm=127,
+            paper_height_mm=177.8,
+            paper_size_id="5x7",
+            photo_width_mm=50,
+            photo_height_mm=70,
+            photo_count=5,
+            photos_per_sheet=2,
+        )
+        sources = [Image.new("RGB", (10, 10), (index * 40, 0, 0)) for index in range(5)]
+        pages = compose_n_up_pages(
+            sources,
+            _settings(127, 177.8),
+            (25, 25),
+            layout,
+            SheetLayout("50x70", 2),
+        )
+        self.assertEqual(len(pages), 3)
+        first, second = layout["placements"][0], layout["placements"][1]
+        first_pixel = (round(first["x_mm"] / 25.4 * 25) + 2, round(first["y_mm"] / 25.4 * 25) + 2)
+        second_pixel = (round(second["x_mm"] / 25.4 * 25) + 2, round(second["y_mm"] / 25.4 * 25) + 2)
+        self.assertEqual(pages[0].getpixel(first_pixel), (0, 0, 0))
+        self.assertEqual(pages[0].getpixel(second_pixel), (40, 0, 0))
+        last = layout["placements"][4]
+        last_pixel = (round(last["x_mm"] / 25.4 * 25) + 2, round(last["y_mm"] / 25.4 * 25) + 2)
+        self.assertEqual(pages[2].getpixel(last_pixel), (160, 0, 0))
+
+    def test_sheet_preview_renders_all_pages_with_each_crop_in_selection_order(self):
+        from photomaster_print.models import PrintPhoto, SheetLayout
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = ImageStore()
+            renderer = PreviewRenderer(store)
+            ids = []
+            for index, color in enumerate(("red", "green", "blue")):
+                path = root / f"{index}.png"
+                Image.new("RGB", (30, 40), color).save(path)
+                ids.append(store.open_image(path).id)
+            result = renderer.render_sheet(
+                [PrintPhoto(image_id) for image_id in ids],
+                _settings(101.6, 152.4),
+                False,
+                SheetLayout("50x70", 2),
+            )
+
+        self.assertEqual(len(result.preview_pages), 2)
+        self.assertEqual(result.layout["pageCount"], 2)
+        self.assertTrue(all(page.startswith("data:image/png;base64,") for page in result.preview_pages))
+
+
 if __name__ == "__main__":
     unittest.main()

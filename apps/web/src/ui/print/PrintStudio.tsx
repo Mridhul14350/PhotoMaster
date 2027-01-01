@@ -12,11 +12,14 @@ import {
 import type {
   ImageMetadata,
   CropRect,
+  PhotoSize,
+  PrintPhoto,
   PreviewResult,
   PrintJob,
   PrintLogEntry,
   PrintPreset,
   PrintSettings,
+  SheetLayout,
   PrinterCapabilities,
   PrinterSummary,
   Profile,
@@ -36,6 +39,12 @@ type BatchPhoto = {
 
 const previewKey = (settings: PrintSettings, softProof: boolean, crop: CropRect | null) =>
   JSON.stringify({ settings, softProof, crop });
+const sheetPreviewKey = (
+  settings: PrintSettings,
+  softProof: boolean,
+  photos: PrintPhoto[],
+  sheet: SheetLayout,
+) => JSON.stringify({ settings, softProof, photos, sheet });
 const paperOrientation = (settings: PrintSettings): PaperOrientation =>
   settings.widthMm > settings.heightMm ? "landscape" : "portrait";
 
@@ -76,6 +85,7 @@ export function PrintStudio() {
   const [api, setApi] = useState<PrintApi | null>(null);
   const [printers, setPrinters] = useState<PrinterSummary[]>([]);
   const [capabilities, setCapabilities] = useState<PrinterCapabilities | null>(null);
+  const [photoSizes, setPhotoSizes] = useState<PhotoSize[]>([]);
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [presets, setPresets] = useState<PrintPreset[]>([]);
   const [recentJobs, setRecentJobs] = useState<PrintLogEntry[]>([]);
@@ -89,6 +99,10 @@ export function PrintStudio() {
   const [job, setJob] = useState<PrintJob | null>(null);
   const [actionError, setActionError] = useState("");
   const [photos, setPhotos] = useState<BatchPhoto[]>([]);
+  const [outputMode, setOutputMode] = useState<"single" | "n-up">("single");
+  const [photoSizeId, setPhotoSizeId] = useState("");
+  const [photosPerPage, setPhotosPerPage] = useState("");
+  const [previewPageIndex, setPreviewPageIndex] = useState(0);
   const [batchBusy, setBatchBusy] = useState(false);
   const [batchPaused, setBatchPaused] = useState(false);
   const [uploadPaused, setUploadPaused] = useState(false);
@@ -98,6 +112,27 @@ export function PrintStudio() {
   const batchBusyRef = useRef(false);
   const activePhoto = photos.find((photo) => photo.image?.id === image?.id);
   const activeCrop = activePhoto?.crop ?? null;
+  const sheetPhotos: PrintPhoto[] = photos.map((photo) => ({
+    imageId: photo.image?.id ?? "",
+    crop: photo.crop,
+  }));
+  const sheetSelection: SheetLayout | null = photoSizeId
+    ? { photoSizeId, photosPerPage: photosPerPage ? Number(photosPerPage) : null }
+    : null;
+  const sheetReady =
+    photos.length > 0 &&
+    photos.every((photo) =>
+      photo.image &&
+      photo.crop &&
+      photo.status !== "uploading" &&
+      photo.status !== "pending" &&
+      photo.status !== "queued" &&
+      photo.status !== "printing"
+    );
+  const currentSheetPreviewKey =
+    settings && sheetSelection
+      ? sheetPreviewKey(settings, softProof, sheetPhotos, sheetSelection)
+      : "";
 
   const connectWithConnection = useCallback(async (connectionDetails: PrintAgentConnection) => {
     const attempt = ++attemptId.current;
@@ -111,11 +146,12 @@ export function PrintStudio() {
       setApi(client);
 
       stage = "loading printer data";
-      const [availablePrinters, availableProfiles, availablePresets, logs] = await Promise.all([
+      const [availablePrinters, availableProfiles, availablePresets, logs, availablePhotoSizes] = await Promise.all([
         client.listPrinters(),
         client.listProfiles(),
         client.listPresets(),
         client.listPrintLogs(),
+        client.listPhotoSizes(),
       ]);
       if (attempt !== attemptId.current) return;
 
@@ -123,6 +159,7 @@ export function PrintStudio() {
       setProfiles(availableProfiles);
       setPresets(availablePresets);
       setRecentJobs(logs);
+      setPhotoSizes(availablePhotoSizes);
       const selectedPrinter =
         availablePrinters.find((printer) => printer.isDefault) ?? availablePrinters[0];
       if (selectedPrinter) {
@@ -179,15 +216,27 @@ export function PrintStudio() {
 
   useEffect(() => {
     if (!api || !image || !settings) return;
+    if (outputMode === "n-up" && (!sheetSelection || !sheetReady)) {
+      setPreview(null);
+      setPreviewSettingsKey("");
+      setPreviewPending(false);
+      return;
+    }
     let active = true;
-    const signature = previewKey(settings, softProof, activeCrop);
+    const signature = outputMode === "n-up"
+      ? currentSheetPreviewKey
+      : previewKey(settings, softProof, activeCrop);
     setPreviewPending(true);
     setPreviewError("");
-    void api.renderPreview(image.id, settings, softProof, activeCrop ?? undefined)
+    const rendering = outputMode === "n-up"
+      ? api.renderSheetPreview(image.id, settings, softProof, sheetPhotos, sheetSelection!)
+      : api.renderPreview(image.id, settings, softProof, activeCrop ?? undefined);
+    void rendering
       .then((result) => {
         if (!active) return;
         setPreview(result);
         setPreviewSettingsKey(signature);
+        setPreviewPageIndex(0);
       })
       .catch((error: unknown) => {
         if (!active) return;
@@ -199,7 +248,18 @@ export function PrintStudio() {
     return () => {
       active = false;
     };
-  }, [api, image, settings, softProof, activeCrop]);
+  }, [
+    api,
+    image,
+    settings,
+    softProof,
+    activeCrop,
+    outputMode,
+    sheetSelection?.photoSizeId,
+    sheetSelection?.photosPerPage,
+    sheetReady,
+    currentSheetPreviewKey,
+  ]);
 
   useEffect(() => {
     if (!api || !job || (job.status !== "queued" && job.status !== "printing")) return;
@@ -265,6 +325,9 @@ export function PrintStudio() {
     setSettings(null);
     setImage(null);
     setPhotos([]);
+    setOutputMode("single");
+    setPhotoSizeId("");
+    setPhotosPerPage("");
     setBatchPaused(false);
     setUploadPaused(false);
     setPreview(null);
@@ -391,7 +454,11 @@ export function PrintStudio() {
     !!preview &&
     !!settings &&
     !previewPending &&
-    previewSettingsKey === previewKey(settings, softProof, activeCrop);
+    previewSettingsKey === (
+      outputMode === "n-up"
+        ? currentSheetPreviewKey
+        : previewKey(settings, softProof, activeCrop)
+    );
   const canPrint =
     connection === "connected" &&
     !!api &&
@@ -405,7 +472,9 @@ export function PrintStudio() {
     !!settings.qualityId &&
     !!settings.colorOwner &&
     !batchBusy &&
-    photos.some((photo) => photo.status === "ready") &&
+    (outputMode === "n-up"
+      ? sheetReady && !!sheetSelection
+      : photos.some((photo) => photo.status === "ready")) &&
     currentPreview;
 
   const changeCrop = (change: (crop: CropRect, image: ImageMetadata) => CropRect) => {
@@ -491,6 +560,47 @@ export function PrintStudio() {
     }
   };
 
+  const runSheet = async () => {
+    if (!api || !settings || !currentPreview || !sheetSelection || !sheetReady || batchBusyRef.current) return;
+    batchBusyRef.current = true;
+    setBatchBusy(true);
+    setBatchPaused(false);
+    setActionError("");
+    setPhotos((current) => current.map((photo) => ({
+      ...photo,
+      status: "queued",
+      error: "",
+    })));
+    try {
+      const created = await api.createSheetPrintJob(
+        settings,
+        photos.map((photo) => ({ imageId: photo.image!.id, crop: photo.crop })),
+        sheetSelection,
+      );
+      setJob(created);
+      let latest = created;
+      while (latest.status === "queued" || latest.status === "printing") {
+        setPhotos((current) => current.map((photo) => ({ ...photo, status: "printing" })));
+        await new Promise((resolve) => window.setTimeout(resolve, 1000));
+        latest = await api.getPrintJob(created.id);
+        setJob(latest);
+      }
+      if (latest.status !== "completed") {
+        throw new Error(latest.errorMessage ?? `The print job ${latest.status}.`);
+      }
+      setPhotos((current) => current.map((photo) => ({ ...photo, status: "completed", error: "" })));
+      void api.listPrintLogs().then(setRecentJobs).catch(() => undefined);
+    } catch (error) {
+      const message = messageOf(error);
+      setActionError(`N-up print failed. ${message}`);
+      setPhotos((current) => current.map((photo) => ({ ...photo, status: "failed", error: message })));
+      setBatchPaused(true);
+    } finally {
+      batchBusyRef.current = false;
+      setBatchBusy(false);
+    }
+  };
+
   const retryPhoto = async (id: number) => {
     const photo = photos.find((item) => item.id === id);
     if (!api || !photo || batchBusyRef.current) return;
@@ -550,6 +660,8 @@ export function PrintStudio() {
         : connection === "error"
           ? "Connection needs attention"
           : "Disconnected";
+  const previewPages = preview?.previewPages ?? [];
+  const visiblePreviewPage = previewPages[previewPageIndex] ?? preview?.previewDataUrl;
 
   return (
     <main id="main" className="print-studio-page" data-pp-page="print-studio">
@@ -655,7 +767,64 @@ export function PrintStudio() {
           </div>
           {photos.length > 0 && (
             <section className="print-batch" aria-label="Selected photos">
-              <h3>Photos · one per page</h3>
+              <h3>{outputMode === "single" ? "Photos · one per page" : "Photos · N-up sheet"}</h3>
+              <label className="print-field">
+                <span>Output layout</span>
+                <select
+                  aria-label="Output layout"
+                  value={outputMode}
+                  disabled={batchBusy}
+                  onChange={(event) => {
+                    setOutputMode(event.target.value as "single" | "n-up");
+                    setPreview(null);
+                    setPreviewSettingsKey("");
+                  }}
+                >
+                  <option value="single">One photo per page</option>
+                  <option value="n-up">Multiple photos per page (N-up)</option>
+                </select>
+              </label>
+              {outputMode === "n-up" && (
+                <>
+                  <div className="print-field-pair">
+                    <label className="print-field">
+                      <span>Photo size on sheet</span>
+                      <select
+                        aria-label="Photo size on sheet"
+                        value={photoSizeId}
+                        disabled={batchBusy}
+                        onChange={(event) => setPhotoSizeId(event.target.value)}
+                      >
+                        <option value="">Choose a photo size</option>
+                        {photoSizes.map((size) => (
+                          <option key={size.id} value={size.id}>{size.label}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="print-field">
+                      <span>Photos per page</span>
+                      <input
+                        aria-label="Photos per page"
+                        type="number"
+                        min="1"
+                        step="1"
+                        placeholder="As many as fit"
+                        value={photosPerPage}
+                        disabled={batchBusy}
+                        onChange={(event) => setPhotosPerPage(event.target.value)}
+                      />
+                    </label>
+                  </div>
+                  {!photoSizeId && (
+                    <p className="print-muted-copy" role="status">
+                      Choose one of the five existing photo sizes to preview and print this sheet.
+                    </p>
+                  )}
+                  <p className="print-muted-copy">
+                    Auto orientation, centred fill; 4 × 6 uses edge-to-edge and other papers use cut-marks with 3 mm margins and gaps. Counts clamp to page capacity; extra photos continue on later pages.
+                  </p>
+                </>
+              )}
               <ol>
                 {photos.map((photo, index) => (
                   <li key={photo.id}>
@@ -690,7 +859,7 @@ export function PrintStudio() {
                       >
                         Move down
                       </button>
-                      {photo.status === "failed" && (
+                      {photo.status === "failed" && outputMode === "single" && (
                         <button
                           type="button"
                           className="secondary small-button"
@@ -734,7 +903,18 @@ export function PrintStudio() {
                   </button>
                 </div>
               )}
-              {batchPaused && photos.some((photo) => photo.status === "ready") && (
+              {batchPaused && outputMode === "n-up" && photos.some((photo) => photo.image) && (
+                <div className="print-batch-choice" role="group" aria-label="After print failure">
+                  <p role="status">The N-up sheet failed. Retry the same ordered sheet or stop.</p>
+                  <button type="button" className="secondary small-button" onClick={() => void runSheet()}>
+                    Retry N-up sheet
+                  </button>
+                  <button type="button" className="secondary small-button" onClick={() => setBatchPaused(false)}>
+                    Stop remaining photos
+                  </button>
+                </div>
+              )}
+              {batchPaused && outputMode === "single" && photos.some((photo) => photo.status === "ready") && (
                 <div className="print-batch-choice" role="group" aria-label="After print failure">
                   <p role="status">A photo failed. Choose what to do with the remaining photos.</p>
                   <button
@@ -778,17 +958,43 @@ export function PrintStudio() {
           <div
             className="print-paper"
             style={{
-              aspectRatio: settings ? `${settings.widthMm} / ${settings.heightMm}` : "4 / 6",
+              aspectRatio: preview?.layout
+                ? `${preview.layout.widthMm} / ${preview.layout.heightMm}`
+                : settings ? `${settings.widthMm} / ${settings.heightMm}` : "4 / 6",
             }}
           >
               {preview?.previewDataUrl && image ? (
-                <img src={preview.previewDataUrl} alt="Print preview of the selected photo" />
+                <img
+                  src={visiblePreviewPage}
+                  alt={outputMode === "n-up" ? `N-up print preview, page ${previewPageIndex + 1}` : "Print preview of the selected photo"}
+                />
               ) : (
                 <div className="print-preview-placeholder">
                   <span>{image ? "Preparing preview…" : "Your paper preview will appear here"}</span>
                 </div>
               )}
             </div>
+            {outputMode === "n-up" && previewPages.length > 1 && (
+              <nav className="print-preview-pages" aria-label="N-up preview pages">
+                <button
+                  type="button"
+                  className="secondary small-button"
+                  onClick={() => setPreviewPageIndex((index) => Math.max(0, index - 1))}
+                  disabled={previewPageIndex === 0}
+                >
+                  Previous page
+                </button>
+                <span>Page {previewPageIndex + 1} of {previewPages.length}</span>
+                <button
+                  type="button"
+                  className="secondary small-button"
+                  onClick={() => setPreviewPageIndex((index) => Math.min(previewPages.length - 1, index + 1))}
+                  disabled={previewPageIndex >= previewPages.length - 1}
+                >
+                  Next page
+                </button>
+              </nav>
+            )}
           </div>
           <div className="print-preview-footer">
             <label className="print-check-control">
@@ -814,6 +1020,14 @@ export function PrintStudio() {
               {preview.gamutWarnings.map((warning) => <li key={warning}>{warning}</li>)}
             </ul>
           ) : null}
+          {outputMode === "n-up" && preview?.layout && (
+            <p className="print-muted-copy" role="status">
+              {preview.layout.orientation} · {preview.layout.photosPerPage} per page ·
+              {" "}{preview.layout.capacity} capacity · {preview.layout.pageCount} page(s) ·
+              {" "}{preview.layout.style}
+              {preview.layout.marginMm > 0 ? ` · ${preview.layout.marginMm} mm margins/gaps` : ""}
+            </p>
+          )}
           {image && (
             <div className="print-image-metadata">
               <h3>Image details</h3>
@@ -1039,11 +1253,13 @@ export function PrintStudio() {
           <button
             type="button"
             className="primary print-submit"
-            onClick={() => void runBatch(photos.filter((photo) => photo.status === "ready").map((photo) => photo.id))}
+            onClick={() => outputMode === "n-up"
+              ? void runSheet()
+              : void runBatch(photos.filter((photo) => photo.status === "ready").map((photo) => photo.id))}
             disabled={!canPrint}
           >
             <Printer size={16} aria-hidden />
-            Print photos one per page
+            {outputMode === "n-up" ? "Print N-up sheet" : "Print photos one per page"}
           </button>
           {!canPrint && (
             <p className="print-muted-copy">

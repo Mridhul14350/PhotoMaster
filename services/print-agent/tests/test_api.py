@@ -18,11 +18,13 @@ from photomaster_print.models import (
     PrintJob,
     PrintJobStatus,
     PrintLogEntry,
+    PrintPhoto,
     PrintOption,
     PrintSettings,
     PrinterCapabilities,
     PrinterSummary,
     RenderingIntent,
+    SheetLayout,
 )
 
 
@@ -143,13 +145,17 @@ class FakePreviews:
         self.calls.append(("render", image_id, settings, soft_proof, crop))
         return PREVIEW
 
+    def render_sheet(self, photos, settings, soft_proof, sheet):
+        self.calls.append(("render_sheet", photos, settings, soft_proof, sheet))
+        return PREVIEW
+
 
 class FakeJobs:
     def __init__(self):
         self.calls = []
 
-    def create(self, image_id, settings, crop=None):
-        self.calls.append(("create", image_id, settings, crop))
+    def create(self, image_id, settings, crop=None, photos=None, sheet=None):
+        self.calls.append(("create", image_id, settings, crop, photos, sheet))
         return JOB
 
     def get(self, job_id):
@@ -283,6 +289,46 @@ class PrintApiTests(unittest.TestCase):
         expected = CropRect(20, 30, 600, 900)
         self.assertEqual(self.application.previews.calls[0][4], expected)
         self.assertEqual(self.application.jobs.calls[0][3], expected)
+
+    def test_photo_sizes_and_n_up_preview_and_job_contracts(self):
+        sizes = self.client.get("/api/photo-sizes", headers=self.headers)
+        photos = [
+            {"imageId": "first", "crop": {"x": 1, "y": 2, "width": 30, "height": 40}},
+            {"imageId": "second"},
+        ]
+        sheet = {"photoSizeId": "35x45", "photosPerPage": 4}
+        preview = self.client.post(
+            f"/api/images/{IMAGE.id}/preview",
+            headers=self.headers,
+            json={
+                "settings": SETTINGS.to_dict(),
+                "softProof": False,
+                "photos": photos,
+                "sheet": sheet,
+            },
+        )
+        job = self.client.post(
+            "/api/print/jobs",
+            headers=self.headers,
+            json={"settings": SETTINGS.to_dict(), "photos": photos, "sheet": sheet},
+        )
+
+        self.assertEqual(sizes.status_code, 200)
+        self.assertEqual([item["id"] for item in sizes.json()], ["35x45", "50x70", "33x48", "51x51", "2x2"])
+        self.assertEqual(preview.status_code, 200)
+        self.assertEqual(job.status_code, 200)
+        expected_photos = [
+            PrintPhoto("first", CropRect(1, 2, 30, 40)),
+            PrintPhoto("second"),
+        ]
+        self.assertEqual(
+            self.application.previews.calls[0],
+            ("render_sheet", expected_photos, SETTINGS, False, SheetLayout("35x45", 4)),
+        )
+        self.assertEqual(
+            self.application.jobs.calls[0],
+            ("create", "first", SETTINGS, None, expected_photos, SheetLayout("35x45", 4)),
+        )
 
     def test_printer_routes_encode_names_and_save_settings_with_empty_204(self):
         printers = self.client.get("/api/printers", headers=self.headers)

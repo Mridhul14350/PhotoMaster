@@ -11,6 +11,9 @@ export type ImageMetadata = {
 };
 
 export type CropRect = { x: number; y: number; width: number; height: number };
+export type PrintPhoto = { imageId: string; crop: CropRect | null };
+export type SheetLayout = { photoSizeId: string; photosPerPage: number | null };
+export type PhotoSize = { id: string; label: string; widthMm: number; heightMm: number };
 
 export type PrintSettings = {
   printerName: string;
@@ -36,6 +39,29 @@ export type PreviewResult = {
   gamutWarnings: string[];
   warnings: string[];
   settingsRevision: string;
+  previewPages?: string[];
+  layout?: {
+    orientation: "portrait" | "landscape";
+    style: "edge-to-edge" | "cut-marks";
+    capacity: number;
+    photosPerPage: number;
+    photoCount: number;
+    pageCount: number;
+    widthMm: number;
+    heightMm: number;
+    marginMm: number;
+    gapMm: number;
+    placements: {
+      index: number;
+      page: number;
+      row: number;
+      column: number;
+      xMm: number;
+      yMm: number;
+      widthMm: number;
+      heightMm: number;
+    }[];
+  } | null;
 };
 
 export type PrinterSummary = { name: string; isDefault: boolean };

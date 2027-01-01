@@ -1,6 +1,6 @@
 """Shared, JSON-serializable API contracts for the local print agent."""
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from datetime import datetime
 from enum import Enum
 from typing import Any
@@ -78,6 +78,18 @@ class CropRect(JsonModel):
     height: float
 
 
+@dataclass(frozen=True)
+class PrintPhoto(JsonModel):
+    image_id: str
+    crop: CropRect | None = None
+
+
+@dataclass(frozen=True)
+class SheetLayout(JsonModel):
+    photo_size_id: str
+    photos_per_page: int | None = None
+
+
 @dataclass
 class PrintOption(JsonModel):
     id: str
@@ -131,6 +143,8 @@ class PreviewResult(JsonModel):
     warnings: list[str]
     settings_revision: str
     soft_proof_applied: bool
+    preview_pages: list[str] = field(default_factory=list)
+    layout: dict[str, Any] | None = None
 
 
 @dataclass

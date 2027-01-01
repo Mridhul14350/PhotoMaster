@@ -10,7 +10,7 @@ from PIL import Image, ImageOps
 
 from ..errors import AgentError
 from ..images import ImageStore
-from ..models import CropRect, FitMode, PreviewResult, PrintSettings
+from ..models import CropRect, FitMode, PreviewResult, PrintPhoto, PrintSettings, SheetLayout
 
 
 _MM_PER_INCH = 25.4
@@ -18,6 +18,125 @@ _PREVIEW_MAX_EDGE = 1600
 _PREVIEW_DPI = 300
 _MAX_LAYOUT_EDGE = 20_000
 _MAX_LAYOUT_PIXELS = 100_000_000
+
+
+def calculate_n_up_layout(
+    *,
+    paper_width_mm: float,
+    paper_height_mm: float,
+    paper_size_id: str,
+    photo_width_mm: float,
+    photo_height_mm: float,
+    photo_count: int,
+    photos_per_sheet: int | None = None,
+    orientation: str = "auto",
+    fill: str = "centred",
+) -> dict:
+    values = (paper_width_mm, paper_height_mm, photo_width_mm, photo_height_mm)
+    try:
+        valid_dimensions = all(math.isfinite(float(value)) and float(value) > 0 for value in values)
+    except (TypeError, ValueError, OverflowError):
+        valid_dimensions = False
+    if not valid_dimensions or not isinstance(paper_size_id, str):
+        raise AgentError("INVALID_SHEET_LAYOUT", "The sheet layout dimensions are invalid.", 400)
+    if isinstance(photo_count, bool) or not isinstance(photo_count, int) or photo_count < 1:
+        raise AgentError("INVALID_SHEET_LAYOUT", "The sheet photo count is invalid.", 400)
+    if photos_per_sheet is not None and (
+        isinstance(photos_per_sheet, bool)
+        or not isinstance(photos_per_sheet, int)
+        or photos_per_sheet < 1
+    ):
+        raise AgentError("INVALID_SHEET_LAYOUT", "The sheet photo count is invalid.", 400)
+    if orientation not in ("auto", "portrait", "landscape") or fill not in ("centred", "corner"):
+        raise AgentError("INVALID_SHEET_LAYOUT", "The sheet layout options are invalid.", 400)
+
+    style = {
+        "4x6": "edge-to-edge",
+        "5x7": "cut-marks",
+        "a4": "cut-marks",
+        "letter": "cut-marks",
+    }.get(paper_size_id.casefold(), "cut-marks")
+    known_papers = {
+        "4x6": (101.6, 152.4),
+        "5x7": (127.0, 177.8),
+        "a4": (210.0, 297.0),
+        "letter": (215.9, 279.4),
+    }
+    for paper_id, dimensions in known_papers.items():
+        if (
+            math.isclose(float(paper_width_mm), dimensions[0], abs_tol=0.1)
+            and math.isclose(float(paper_height_mm), dimensions[1], abs_tol=0.1)
+        ) or (
+            math.isclose(float(paper_width_mm), dimensions[1], abs_tol=0.1)
+            and math.isclose(float(paper_height_mm), dimensions[0], abs_tol=0.1)
+        ):
+            style = "edge-to-edge" if paper_id == "4x6" else "cut-marks"
+            break
+    margin_mm = gap_mm = 3.0 if style == "cut-marks" else 0.0
+    photo_width_mm, photo_height_mm = float(photo_width_mm), float(photo_height_mm)
+    orientations = ("portrait", "landscape") if orientation == "auto" else (orientation,)
+    candidates = []
+    for selected_orientation in orientations:
+        width, height = float(paper_width_mm), float(paper_height_mm)
+        if (width > height) != (selected_orientation == "landscape"):
+            width, height = height, width
+        available_width = width - 2 * margin_mm
+        available_height = height - 2 * margin_mm
+        columns = max(0, math.floor((available_width + gap_mm) / (photo_width_mm + gap_mm)))
+        rows = max(0, math.floor((available_height + gap_mm) / (photo_height_mm + gap_mm)))
+        capacity = columns * rows
+        candidates.append((
+            capacity, selected_orientation, width, height, columns, rows,
+            available_width, available_height,
+        ))
+    (
+        capacity, selected_orientation, width, height, columns, rows,
+        available_width, available_height,
+    ) = max(
+        candidates,
+        key=lambda item: (item[0], item[1] == "portrait"),
+    )
+    if capacity < 1:
+        raise AgentError("INVALID_SHEET_LAYOUT", "The selected photo does not fit on this paper.", 400)
+    per_sheet = min(photos_per_sheet or capacity, capacity)
+    placements = []
+    for index in range(photo_count):
+        page = index // per_sheet
+        position = index % per_sheet
+        page_count = min(per_sheet, photo_count - page * per_sheet)
+        page_columns = min(columns, page_count)
+        page_rows = math.ceil(page_count / page_columns)
+        grid_width = page_columns * photo_width_mm + max(0, page_columns - 1) * gap_mm
+        grid_height = page_rows * photo_height_mm + max(0, page_rows - 1) * gap_mm
+        origin_x = margin_mm + (available_width - grid_width) / 2 if fill == "centred" else margin_mm
+        origin_y = margin_mm + (available_height - grid_height) / 2 if fill == "centred" else margin_mm
+        row, column = divmod(position, page_columns)
+        placements.append({
+            "index": index,
+            "page": page,
+            "row": row,
+            "column": column,
+            "x_mm": origin_x + column * (photo_width_mm + gap_mm),
+            "y_mm": origin_y + row * (photo_height_mm + gap_mm),
+            "width_mm": photo_width_mm,
+            "height_mm": photo_height_mm,
+        })
+    return {
+        "orientation": selected_orientation,
+        "style": style,
+        "fill": fill,
+        "margin_mm": margin_mm,
+        "gap_mm": gap_mm,
+        "capacity": capacity,
+        "photos_per_sheet": per_sheet,
+        "photo_count": photo_count,
+        "pages": math.ceil(photo_count / per_sheet),
+        "width_mm": width,
+        "height_mm": height,
+        "columns": columns,
+        "rows": rows,
+        "placements": placements,
+    }
 
 
 def compose_print_page(
@@ -71,15 +190,66 @@ class PreviewRenderer:
         soft_proof: bool,
         crop: CropRect | None = None,
     ) -> PreviewResult:
-        path = self._image_store.get_local_path(image_id)
+        return self._render_photos(
+            [PrintPhoto(image_id, crop)],
+            settings,
+            soft_proof,
+        )
+
+    def render_sheet(
+        self,
+        photos: list[PrintPhoto],
+        settings: PrintSettings,
+        soft_proof: bool,
+        layout: SheetLayout,
+    ) -> PreviewResult:
+        if not photos:
+            raise AgentError("INVALID_SHEET_LAYOUT", "Select at least one photo for the sheet.", 400)
+        return self._render_photos(photos, settings, soft_proof, layout)
+
+    def _render_photos(
+        self,
+        photos: list[PrintPhoto],
+        settings: PrintSettings,
+        soft_proof: bool,
+        sheet: SheetLayout | None = None,
+    ) -> PreviewResult:
         dpi = _preview_dpi(settings)
+        layout = None
+        if sheet is not None:
+            size = get_photo_size(sheet.photo_size_id)
+            layout = calculate_n_up_layout(
+                paper_width_mm=settings.width_mm,
+                paper_height_mm=settings.height_mm,
+                paper_size_id=settings.paper_size_id,
+                photo_width_mm=size[0],
+                photo_height_mm=size[1],
+                photo_count=len(photos),
+                photos_per_sheet=sheet.photos_per_page,
+            )
+            dpi = (dpi[0], dpi[1])
+        rendered_pages = []
         try:
-            with Image.open(path) as image:
-                page = (
-                    compose_print_page(image, settings, dpi)
-                    if crop is None
-                    else compose_print_page(image, settings, dpi, crop)
-                )
+            if layout is None:
+                photo = photos[0]
+                path = self._image_store.get_local_path(photo.image_id)
+                with Image.open(path) as image:
+                    page = (
+                        compose_print_page(image, settings, dpi)
+                        if photo.crop is None
+                        else compose_print_page(image, settings, dpi, photo.crop)
+                    )
+                rendered_pages.append(page)
+            else:
+                sources = []
+                for photo in photos:
+                    path = self._image_store.get_local_path(photo.image_id)
+                    with Image.open(path) as image:
+                        source = ImageOps.exif_transpose(image).copy()
+                    if photo.crop is not None:
+                        source = source.crop(validate_crop(photo.crop, source.size))
+                    sources.append(source)
+                rendered_pages = compose_n_up_pages(sources, settings, dpi, layout, sheet)
         except AgentError:
             raise
         except (OSError, ValueError, TypeError) as error:
@@ -89,16 +259,34 @@ class PreviewRenderer:
                 400,
             ) from error
 
-        ppi = page.info.pop("ppi")
-        page.thumbnail((_PREVIEW_MAX_EDGE, _PREVIEW_MAX_EDGE), Image.Resampling.LANCZOS)
-        output = io.BytesIO()
-        page.save(output, format="PNG")
+        ppi = rendered_pages[0].info.pop("ppi")
+        page_data_urls = []
+        for page in rendered_pages:
+            page.thumbnail((_PREVIEW_MAX_EDGE, _PREVIEW_MAX_EDGE), Image.Resampling.LANCZOS)
+            output = io.BytesIO()
+            page.save(output, format="PNG")
+            page_data_urls.append(
+                "data:image/png;base64," + base64.b64encode(output.getvalue()).decode("ascii")
+            )
 
-        canonical_settings = json.dumps(
+        revision_value = (
             {
                 "settings": settings.to_dict(),
-                "crop": crop.to_dict() if crop is not None else None,
-            } if crop is not None else settings.to_dict(),
+                "photos": [
+                    {"imageId": photo.image_id, "crop": photo.crop.to_dict() if photo.crop else None}
+                    for photo in photos
+                ],
+                "sheet": sheet.to_dict(),
+            }
+            if sheet is not None
+            else (
+                {"settings": settings.to_dict(), "crop": photos[0].crop.to_dict()}
+                if photos[0].crop is not None
+                else settings.to_dict()
+            )
+        )
+        canonical_settings = json.dumps(
+            revision_value,
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=False,
@@ -109,13 +297,116 @@ class PreviewRenderer:
             else "This preview is not ICC-proofed; color is managed by the printer driver."
         )
         return PreviewResult(
-            preview_data_url="data:image/png;base64," + base64.b64encode(output.getvalue()).decode("ascii"),
+            preview_data_url=page_data_urls[0],
             ppi=ppi,
             gamut_warnings=[],
             warnings=[warning],
             settings_revision=hashlib.sha256(canonical_settings).hexdigest(),
             soft_proof_applied=False,
+            preview_pages=page_data_urls,
+            layout=_public_layout(layout) if layout is not None else None,
         )
+
+
+PHOTO_SIZES = {
+    "35x45": (35.0, 45.0),
+    "50x70": (50.0, 70.0),
+    "33x48": (33.0, 48.0),
+    "51x51": (51.0, 51.0),
+    "2x2": (50.8, 50.8),
+}
+
+
+def get_photo_size(photo_size_id: str) -> tuple[float, float]:
+    try:
+        return PHOTO_SIZES[photo_size_id]
+    except (KeyError, TypeError):
+        raise AgentError("INVALID_PHOTO_SIZE", "Choose one of the available photo sizes.", 400) from None
+
+
+def compose_n_up_pages(
+    sources: list[Image.Image],
+    settings: PrintSettings,
+    dpi: tuple[int, int],
+    layout: dict,
+    sheet: SheetLayout,
+) -> list[Image.Image]:
+    page_width = max(1, round(layout["width_mm"] / _MM_PER_INCH * dpi[0]))
+    page_height = max(1, round(layout["height_mm"] / _MM_PER_INCH * dpi[1]))
+    photo_width, photo_height = get_photo_size(sheet.photo_size_id)
+    width_px = max(1, round(photo_width / _MM_PER_INCH * dpi[0]))
+    height_px = max(1, round(photo_height / _MM_PER_INCH * dpi[1]))
+    ppi = min(
+        min(
+            source.width / (photo_width / _MM_PER_INCH),
+            source.height / (photo_height / _MM_PER_INCH),
+        )
+        for source in sources
+    )
+    pages = [
+        Image.new("RGB", (page_width, page_height), "white")
+        for _ in range(layout["pages"])
+    ]
+    for placement in layout["placements"]:
+        source = _to_rgb(sources[placement["index"]])
+        cell = ImageOps.fit(
+            source,
+            (width_px, height_px),
+            method=Image.Resampling.LANCZOS,
+        )
+        x = round(placement["x_mm"] / _MM_PER_INCH * dpi[0])
+        y = round(placement["y_mm"] / _MM_PER_INCH * dpi[1])
+        pages[placement["page"]].paste(cell, (x, y))
+    from PIL import ImageDraw
+
+    if layout["style"] == "edge-to-edge":
+        for placement in layout["placements"]:
+            page = pages[placement["page"]]
+            x = round(placement["x_mm"] / _MM_PER_INCH * dpi[0])
+            y = round(placement["y_mm"] / _MM_PER_INCH * dpi[1])
+            right = x + width_px
+            bottom = y + height_px
+            if any(
+                other["page"] == placement["page"]
+                and math.isclose(other["x_mm"], placement["x_mm"] + photo_width, abs_tol=0.01)
+                and other["y_mm"] < placement["y_mm"] + photo_height
+                and other["y_mm"] + photo_height > placement["y_mm"]
+                for other in layout["placements"]
+            ):
+                ImageDraw.Draw(page).line((right, y, right, bottom), fill=(200, 200, 200), width=1)
+            if any(
+                other["page"] == placement["page"]
+                and math.isclose(other["y_mm"], placement["y_mm"] + photo_height, abs_tol=0.01)
+                and other["x_mm"] < placement["x_mm"] + photo_width
+                and other["x_mm"] + photo_width > placement["x_mm"]
+                for other in layout["placements"]
+            ):
+                ImageDraw.Draw(page).line((x, bottom, right, bottom), fill=(200, 200, 200), width=1)
+    else:
+        offset = max(1, round(0.3 / _MM_PER_INCH * dpi[0]))
+        length = max(2, round(0.9 / _MM_PER_INCH * dpi[0]))
+        for placement in layout["placements"]:
+            page = pages[placement["page"]]
+            x = round(placement["x_mm"] / _MM_PER_INCH * dpi[0])
+            y = round(placement["y_mm"] / _MM_PER_INCH * dpi[1])
+            right, bottom = x + width_px, y + height_px
+            draw = ImageDraw.Draw(page)
+            for corner_x, corner_y in ((x, y), (right, y), (x, bottom), (right, bottom)):
+                sx = -1 if corner_x == x else 1
+                sy = -1 if corner_y == y else 1
+                draw.line(
+                    (corner_x + sx * offset, corner_y, corner_x + sx * (offset + length), corner_y),
+                    fill=(102, 102, 102),
+                    width=1,
+                )
+                draw.line(
+                    (corner_x, corner_y + sy * offset, corner_x, corner_y + sy * (offset + length)),
+                    fill=(102, 102, 102),
+                    width=1,
+                )
+    for page in pages:
+        page.info["ppi"] = ppi
+    return pages
 
 
 def validate_crop(crop: CropRect, image_size: tuple[int, int]) -> tuple[float, float, float, float]:
@@ -242,3 +533,32 @@ def _to_rgb(image: Image.Image) -> Image.Image:
         background.alpha_composite(rgba)
         return background.convert("RGB")
     return image.convert("RGB")
+
+
+def _public_layout(layout: dict) -> dict:
+    return {
+        "orientation": layout["orientation"],
+        "style": layout["style"],
+        "fill": layout["fill"],
+        "capacity": layout["capacity"],
+        "photosPerPage": layout["photos_per_sheet"],
+        "photoCount": layout["photo_count"],
+        "pageCount": layout["pages"],
+        "widthMm": layout["width_mm"],
+        "heightMm": layout["height_mm"],
+        "marginMm": layout["margin_mm"],
+        "gapMm": layout["gap_mm"],
+        "placements": [
+            {
+                "index": item["index"],
+                "page": item["page"],
+                "row": item["row"],
+                "column": item["column"],
+                "xMm": item["x_mm"],
+                "yMm": item["y_mm"],
+                "widthMm": item["width_mm"],
+                "heightMm": item["height_mm"],
+            }
+            for item in layout["placements"]
+        ],
+    }

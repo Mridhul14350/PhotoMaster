@@ -383,6 +383,20 @@ class GDIPrintAdapterTests(unittest.TestCase):
         self.assertEqual(imagewin.drawn, [(page, 17, (-11, -17, 9, 23))])
         self.assertEqual(progress, [10, 50, 95])
 
+    def test_submits_multiple_pages_inside_one_gdi_document(self):
+        adapter, _, ui, _, imagewin, _ = _gdi_adapter()
+        adapter.get_resolution(GDI_SETTINGS)
+        pages = [Image.new("RGB", (20, 40), color) for color in ("red", "green", "blue")]
+
+        adapter.submit_pages(pages, GDI_SETTINGS, lambda _: None, threading.Event())
+
+        names = [call[0] for call in ui.context.calls]
+        self.assertEqual(names.count("start_doc"), 1)
+        self.assertEqual(names.count("end_doc"), 1)
+        self.assertEqual(names.count("start_page"), 3)
+        self.assertEqual(names.count("end_page"), 3)
+        self.assertEqual([item[0] for item in imagewin.drawn], pages)
+
     def test_cancellation_after_page_start_aborts_without_drawing(self):
         adapter, _, ui, _, imagewin, _ = _gdi_adapter()
         adapter.get_resolution(GDI_SETTINGS)

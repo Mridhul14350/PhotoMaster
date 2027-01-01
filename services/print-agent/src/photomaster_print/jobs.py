@@ -7,7 +7,7 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from .errors import AgentError
 from .images import ImageStore
@@ -19,8 +19,10 @@ from .models import (
     PrintJob,
     PrintJobStatus,
     PrintLogEntry,
+    PrintPhoto,
     PrintSettings,
     RenderingIntent,
+    SheetLayout,
 )
 from .printers.base import PrinterService
 from .printers.gdi import PrintAdapter
@@ -55,6 +57,8 @@ class JobService:
         image_id: str,
         settings: PrintSettings,
         crop: CropRect | None = None,
+        photos: list[PrintPhoto] | None = None,
+        sheet: SheetLayout | None = None,
     ) -> PrintJob:
         with self._lock:
             if self._shutting_down:
@@ -72,10 +76,36 @@ class JobService:
                         409,
                     )
 
-        metadata = self._image_store.get_metadata(image_id)
-        if crop is not None:
-            preview.validate_crop(crop, (metadata.width_px, metadata.height_px))
-        image_path = self._image_store.get_local_path(image_id)
+        selected_photos = photos or [PrintPhoto(image_id, crop)]
+        if sheet is not None and not photos:
+            raise AgentError("INVALID_SHEET_LAYOUT", "Select photos for the sheet.", 400)
+        image_paths = []
+        file_names = []
+        for photo in selected_photos:
+            metadata = self._image_store.get_metadata(photo.image_id)
+            if photo.crop is not None:
+                preview.validate_crop(photo.crop, (metadata.width_px, metadata.height_px))
+            image_paths.append(self._image_store.get_local_path(photo.image_id))
+            file_names.append(metadata.file_name)
+
+        if sheet is not None:
+            photo_width_mm, photo_height_mm = preview.get_photo_size(sheet.photo_size_id)
+            layout = preview.calculate_n_up_layout(
+                paper_width_mm=settings.width_mm,
+                paper_height_mm=settings.height_mm,
+                paper_size_id=settings.paper_size_id,
+                photo_width_mm=photo_width_mm,
+                photo_height_mm=photo_height_mm,
+                photo_count=len(selected_photos),
+                photos_per_sheet=sheet.photos_per_page,
+            )
+            settings = replace(settings, width_mm=layout["width_mm"], height_mm=layout["height_mm"])
+            if layout["pages"] > 1 and not callable(getattr(self._adapter, "submit_pages", None)):
+                raise AgentError(
+                    "MULTIPAGE_PRINT_UNAVAILABLE",
+                    "The selected print adapter cannot submit a multi-page sheet job.",
+                    503,
+                )
         paper_name = self._validate_settings(settings)
         job_id = uuid.uuid4().hex
         job = PrintJob(job_id, PrintJobStatus.QUEUED, 0, True)
@@ -99,11 +129,11 @@ class JobService:
                     )
             self._jobs[job_id] = job
             self._cancel_events[job_id] = cancelled
-            self._job_details[job_id] = (metadata.file_name, settings, paper_name, crop)
+            self._job_details[job_id] = (", ".join(file_names), settings, paper_name, crop)
             self._active_job_id = job_id
             worker = threading.Thread(
                 target=self._run_job,
-                args=(job_id, image_path, settings, cancelled, ready, crop),
+                args=(job_id, image_paths, settings, cancelled, ready, selected_photos, sheet),
                 name="photomaster-print-job",
                 daemon=False,
             )
@@ -208,11 +238,12 @@ class JobService:
     def _run_job(
         self,
         job_id: str,
-        image_path: Path,
+        image_paths: list[Path],
         settings: PrintSettings,
         cancelled: threading.Event,
         ready: threading.Event,
-        crop: CropRect | None,
+        photos: list[PrintPhoto],
+        sheet: SheetLayout | None,
     ) -> None:
         ready.wait()
         submission_started = False
@@ -231,8 +262,37 @@ class JobService:
                 if cancelled.is_set():
                     terminal_status = PrintJobStatus.CANCELLED
                 else:
-                    with Image.open(image_path) as source:
-                        page = preview.compose_print_page(source, settings, dpi, crop)
+                    if sheet is None:
+                        with Image.open(image_paths[0]) as source:
+                            page = (
+                                preview.compose_print_page(source, settings, dpi)
+                                if photos[0].crop is None
+                                else preview.compose_print_page(source, settings, dpi, photos[0].crop)
+                            )
+                        pages = [page]
+                    else:
+                        sources = []
+                        try:
+                            for image_path, photo in zip(image_paths, photos):
+                                with Image.open(image_path) as image:
+                                    source = ImageOps.exif_transpose(image).copy()
+                                if photo.crop is not None:
+                                    source = source.crop(preview.validate_crop(photo.crop, source.size))
+                                sources.append(source)
+                            photo_width_mm, photo_height_mm = preview.get_photo_size(sheet.photo_size_id)
+                            layout = preview.calculate_n_up_layout(
+                                paper_width_mm=settings.width_mm,
+                                paper_height_mm=settings.height_mm,
+                                paper_size_id=settings.paper_size_id,
+                                photo_width_mm=photo_width_mm,
+                                photo_height_mm=photo_height_mm,
+                                photo_count=len(sources),
+                                photos_per_sheet=sheet.photos_per_page,
+                            )
+                            pages = preview.compose_n_up_pages(sources, settings, dpi, layout, sheet)
+                        finally:
+                            for source in sources:
+                                source.close()
                     if cancelled.is_set():
                         terminal_status = PrintJobStatus.CANCELLED
                     else:
@@ -246,12 +306,21 @@ class JobService:
                                 submission_started = True
                                 terminal_status = None
                         if terminal_status is None:
-                            self._adapter.submit(
-                                page,
-                                settings,
-                                lambda value: self._update_progress(job_id, value),
-                                cancelled,
-                            )
+                            submit_pages = getattr(self._adapter, "submit_pages", None)
+                            if callable(submit_pages):
+                                submit_pages(
+                                    pages,
+                                    settings,
+                                    lambda value: self._update_progress(job_id, value),
+                                    cancelled,
+                                )
+                            else:
+                                self._adapter.submit(
+                                    pages[0],
+                                    settings,
+                                    lambda value: self._update_progress(job_id, value),
+                                    cancelled,
+                                )
                             with self._lock:
                                 self._jobs[job_id].can_cancel = False
                             terminal_status = PrintJobStatus.COMPLETED

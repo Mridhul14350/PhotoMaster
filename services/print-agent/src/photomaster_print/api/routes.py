@@ -17,6 +17,8 @@ from ..models import (
     CropRect,
     FitMode,
     PrintSettings,
+    PrintPhoto,
+    SheetLayout,
     RenderingIntent,
 )
 
@@ -123,6 +125,38 @@ def _parse_crop(value: Any) -> CropRect | None:
     return CropRect(*(float(number) for number in numbers))
 
 
+def _parse_photos(value: Any) -> list[PrintPhoto]:
+    if not isinstance(value, list) or not value or len(value) > 100:
+        raise AgentError("INVALID_BATCH", "Select between 1 and 100 photos.", 400)
+    photos = []
+    for item in value:
+        payload = _object(item, "The photo batch is invalid.")
+        if set(payload) not in ({"imageId"}, {"imageId", "crop"}):
+            raise AgentError("INVALID_BATCH", "The photo batch is invalid.", 400)
+        image_id = payload["imageId"]
+        if not isinstance(image_id, str) or not image_id:
+            raise AgentError("INVALID_BATCH", "The photo batch is invalid.", 400)
+        photos.append(PrintPhoto(image_id, _parse_crop(payload.get("crop"))))
+    return photos
+
+
+def _parse_sheet(value: Any) -> SheetLayout:
+    payload = _object(value, "The sheet layout is invalid.")
+    if set(payload) not in ({"photoSizeId"}, {"photoSizeId", "photosPerPage"}):
+        raise AgentError("INVALID_SHEET_LAYOUT", "The sheet layout is invalid.", 400)
+    photo_size_id = payload["photoSizeId"]
+    photos_per_page = payload.get("photosPerPage")
+    if not isinstance(photo_size_id, str) or not photo_size_id:
+        raise AgentError("INVALID_SHEET_LAYOUT", "The sheet layout is invalid.", 400)
+    if photos_per_page is not None and (
+        isinstance(photos_per_page, bool)
+        or not isinstance(photos_per_page, int)
+        or photos_per_page < 1
+    ):
+        raise AgentError("INVALID_SHEET_LAYOUT", "The sheet layout is invalid.", 400)
+    return SheetLayout(photo_size_id, photos_per_page)
+
+
 def create_router(application: AgentApplication) -> APIRouter:
     router = APIRouter()
 
@@ -172,9 +206,36 @@ def create_router(application: AgentApplication) -> APIRouter:
         metadata = await run_in_threadpool(application.images.get_metadata, image_id)
         return metadata.to_dict()
 
+    @router.get("/api/photo-sizes")
+    async def photo_sizes() -> list[dict[str, Any]]:
+        from ..imaging.preview import PHOTO_SIZES
+
+        labels = {
+            "35x45": "35 × 45 mm",
+            "50x70": "50 × 70 mm",
+            "33x48": "33 × 48 mm",
+            "51x51": "51 × 51 mm",
+            "2x2": "2 × 2 in (50.8 × 50.8 mm)",
+        }
+        return [
+            {"id": key, "label": labels[key], "widthMm": width, "heightMm": height}
+            for key, (width, height) in PHOTO_SIZES.items()
+        ]
+
     @router.post("/api/images/{image_id:path}/preview")
     async def preview(image_id: str, request: Request) -> dict[str, Any]:
         payload = _object(await _json_body(request), "The preview request is invalid.")
+        if set(payload) == {"settings", "softProof", "photos", "sheet"} and isinstance(
+            payload["softProof"], bool
+        ):
+            result = await run_in_threadpool(
+                application.previews.render_sheet,
+                _parse_photos(payload["photos"]),
+                _parse_settings(payload["settings"]),
+                payload["softProof"],
+                _parse_sheet(payload["sheet"]),
+            )
+            return result.to_dict()
         if (
             set(payload) not in ({"settings", "softProof"}, {"settings", "softProof", "crop"})
             or not isinstance(payload["softProof"], bool)
@@ -236,6 +297,18 @@ def create_router(application: AgentApplication) -> APIRouter:
     @router.post("/api/print/jobs")
     async def create_job(request: Request) -> dict[str, Any]:
         payload = _object(await _json_body(request), "The print-job request is invalid.")
+        if set(payload) == {"settings", "photos", "sheet"}:
+            photos = _parse_photos(payload["photos"])
+            settings = _parse_settings(payload["settings"])
+            sheet = _parse_sheet(payload["sheet"])
+            job = await run_in_threadpool(
+                application.jobs.create,
+                photos[0].image_id,
+                settings,
+                photos=photos,
+                sheet=sheet,
+            )
+            return job.to_dict()
         if (
             set(payload) not in ({"imageId", "settings"}, {"imageId", "settings", "crop"})
             or not isinstance(payload["imageId"], str)

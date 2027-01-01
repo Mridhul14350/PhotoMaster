@@ -5,11 +5,14 @@ import {
 import type {
   ImageMetadata,
   CropRect,
+  PhotoSize,
+  PrintPhoto,
   PreviewResult,
   PrintJob,
   PrintLogEntry,
   PrintPreset,
   PrintSettings,
+  SheetLayout,
   PrinterCapabilities,
   PrinterSummary,
   Profile,
@@ -52,6 +55,14 @@ export interface PrintApi {
     softProof: boolean,
     crop?: CropRect,
   ): Promise<PreviewResult>;
+  listPhotoSizes(): Promise<PhotoSize[]>;
+  renderSheetPreview(
+    imageId: string,
+    settings: PrintSettings,
+    softProof: boolean,
+    photos: PrintPhoto[],
+    sheet: SheetLayout,
+  ): Promise<PreviewResult>;
   listPrinters(): Promise<PrinterSummary[]>;
   getPrinterCapabilities(printerName: string): Promise<PrinterCapabilities>;
   getPrinterSettings(printerName: string): Promise<PrintSettings>;
@@ -59,6 +70,11 @@ export interface PrintApi {
   listProfiles(): Promise<Profile[]>;
   importProfile(file: File): Promise<Profile>;
   createPrintJob(imageId: string, settings: PrintSettings, crop?: CropRect): Promise<PrintJob>;
+  createSheetPrintJob(
+    settings: PrintSettings,
+    photos: PrintPhoto[],
+    sheet: SheetLayout,
+  ): Promise<PrintJob>;
   getPrintJob(jobId: string): Promise<PrintJob>;
   cancelPrintJob(jobId: string): Promise<PrintJob>;
   listPresets(): Promise<PrintPreset[]>;
@@ -83,6 +99,35 @@ function isFiniteNumber(value: unknown): value is number {
 
 function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every(isString);
+}
+
+function isSheetPreviewLayout(value: unknown): boolean {
+  return value === null || value === undefined || (
+    isRecord(value) &&
+    (value.orientation === "portrait" || value.orientation === "landscape") &&
+    (value.style === "edge-to-edge" || value.style === "cut-marks") &&
+    (value.fill === "centred" || value.fill === "corner") &&
+    isFiniteNumber(value.capacity) &&
+    isFiniteNumber(value.photosPerPage) &&
+    isFiniteNumber(value.photoCount) &&
+    isFiniteNumber(value.pageCount) &&
+    isFiniteNumber(value.widthMm) &&
+    isFiniteNumber(value.heightMm) &&
+    isFiniteNumber(value.marginMm) &&
+    isFiniteNumber(value.gapMm) &&
+    Array.isArray(value.placements) &&
+    value.placements.every((item) =>
+      isRecord(item) &&
+      isFiniteNumber(item.index) &&
+      isFiniteNumber(item.page) &&
+      isFiniteNumber(item.row) &&
+      isFiniteNumber(item.column) &&
+      isFiniteNumber(item.xMm) &&
+      isFiniteNumber(item.yMm) &&
+      isFiniteNumber(item.widthMm) &&
+      isFiniteNumber(item.heightMm)
+    )
+  );
 }
 
 function isPrintOption(value: unknown): boolean {
@@ -129,7 +174,17 @@ function isPreviewResult(value: unknown): value is PreviewResult {
     isFiniteNumber(value.ppi) &&
     isStringArray(value.gamutWarnings) &&
     isStringArray(value.warnings) &&
-    isString(value.settingsRevision);
+    isString(value.settingsRevision) &&
+    (value.previewPages === undefined || isStringArray(value.previewPages)) &&
+    isSheetPreviewLayout(value.layout);
+}
+
+function isPhotoSize(value: unknown): value is PhotoSize {
+  return isRecord(value) &&
+    isString(value.id) &&
+    isString(value.label) &&
+    isFiniteNumber(value.widthMm) &&
+    isFiniteNumber(value.heightMm);
 }
 
 function isPrinterSummary(value: unknown): value is PrinterSummary {
@@ -356,6 +411,16 @@ export function createPrintApi(
         isPreviewResult,
       );
     },
+    listPhotoSizes() {
+      return jsonArray("/api/photo-sizes", isPhotoSize);
+    },
+    renderSheetPreview(imageId, settings, softProof, photos, sheet) {
+      return json(
+        `/api/images/${requiredSegment(imageId, "Image ID")}/preview`,
+        { method: "POST", body: JSON.stringify({ settings, softProof, photos, sheet }) },
+        isPreviewResult,
+      );
+    },
     listPrinters() {
       return jsonArray("/api/printers", isPrinterSummary);
     },
@@ -402,6 +467,13 @@ export function createPrintApi(
           method: "POST",
           body: JSON.stringify({ imageId, settings: printSettings, ...(crop ? { crop } : {}) }),
         },
+        isPrintJob,
+      );
+    },
+    createSheetPrintJob(printSettings, photos, sheet) {
+      return json(
+        "/api/print/jobs",
+        { method: "POST", body: JSON.stringify({ settings: printSettings, photos, sheet }) },
         isPrintJob,
       );
     },

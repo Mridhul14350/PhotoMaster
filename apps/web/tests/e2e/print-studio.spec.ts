@@ -78,7 +78,20 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
       return;
     }
 
-    if (url.pathname === "/api/printers") {
+    if (url.pathname === "/api/photo-sizes") {
+      await route.fulfill({
+        status: 200,
+        headers: cors,
+        contentType: "application/json",
+        body: JSON.stringify([
+          { id: "35x45", label: "35 × 45 mm", widthMm: 35, heightMm: 45 },
+          { id: "50x70", label: "50 × 70 mm", widthMm: 50, heightMm: 70 },
+          { id: "33x48", label: "33 × 48 mm", widthMm: 33, heightMm: 48 },
+          { id: "51x51", label: "51 × 51 mm", widthMm: 51, heightMm: 51 },
+          { id: "2x2", label: "2 × 2 in (50.8 × 50.8 mm)", widthMm: 50.8, heightMm: 50.8 },
+        ]),
+      });
+    } else if (url.pathname === "/api/printers") {
       await route.fulfill({
         status: 200,
         headers: cors,
@@ -161,12 +174,30 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
       if (options.previewDelayMs) {
         await new Promise((resolve) => setTimeout(resolve, options.previewDelayMs));
       }
+      const previewBody = JSON.parse(body);
       await route.fulfill({
         status: 200,
         headers: cors,
         contentType: "application/json",
         body: JSON.stringify({
           previewDataUrl: PREVIEW,
+          ...(previewBody.sheet ? {
+            previewPages: [PREVIEW, PREVIEW],
+            layout: {
+              orientation: "portrait",
+              style: "edge-to-edge",
+              fill: "centred",
+              capacity: 8,
+              photosPerPage: 1,
+              photoCount: previewBody.photos.length,
+              pageCount: previewBody.photos.length,
+              widthMm: 101.6,
+              heightMm: 152.4,
+              marginMm: 0,
+              gapMm: 0,
+              placements: [],
+            },
+          } : {}),
           ppi: 180,
           gamutWarnings: ["Synthetic patterned gamut warning"],
           warnings: [],
@@ -291,6 +322,51 @@ test("crop state is independent per photo and the preview crop is submitted", as
     previewCrops["synthetic-image-1"],
     previewCrops["synthetic-image-2"],
   ]);
+});
+
+test("N-up uses an explicit existing size and submits the ordered preview crops across pages", async ({ page }) => {
+  const requests = await fakeLoopback(page);
+  await page.goto("/print-studio/");
+  await connectWithConfiguredAgent(page);
+  await choosePhotos(page, [
+    { name: "first.jpg", mimeType: "image/jpeg", buffer: Buffer.from("first photo") },
+    { name: "second.jpg", mimeType: "image/jpeg", buffer: Buffer.from("second photo") },
+  ]);
+  await expect(page.locator(".print-batch-status")).toHaveText(["ready", "ready"]);
+  const rows = page.locator(".print-batch li");
+  await page.getByRole("button", { name: "Crop in" }).click();
+  await rows.nth(1).locator(".print-batch-photo").click();
+  await page.getByRole("button", { name: "Crop in" }).click();
+  await page.getByRole("button", { name: "Move crop right" }).click();
+  await page.getByLabel("Output layout").selectOption("n-up");
+  await expect(page.getByRole("button", { name: "Print N-up sheet" })).toBeDisabled();
+  await page.getByLabel("Photo size on sheet").selectOption("35x45");
+  await page.getByLabel("Photos per page").fill("1");
+  await expect(page.getByRole("button", { name: "Print N-up sheet" })).toBeEnabled();
+  await expect(page.getByRole("navigation", { name: "N-up preview pages" })).toContainText("Page 1 of 2");
+  await page.getByRole("button", { name: "Next page" }).click();
+  await expect(page.locator(".print-paper img")).toHaveAttribute("alt", "N-up print preview, page 2");
+
+  const previewRequest = requests
+    .filter((request) => request.url.endsWith("/preview") && JSON.parse(request.body).sheet)
+    .at(-1)!;
+  const previewPayload = JSON.parse(previewRequest.body);
+  expect(previewPayload.sheet).toEqual({ photoSizeId: "35x45", photosPerPage: 1 });
+  expect(previewPayload.photos.map((photo: { imageId: string }) => photo.imageId))
+    .toEqual(["synthetic-image-1", "synthetic-image-2"]);
+  expect(previewPayload.photos.map((photo: { crop: unknown }) => photo.crop))
+    .toEqual([
+      { x: 60, y: 90, width: 1080, height: 1620 },
+      { x: 80, y: 90, width: 1080, height: 1620 },
+    ]);
+
+  await page.getByRole("button", { name: "Print N-up sheet" }).click();
+  await expect(page.locator(".print-batch-status")).toHaveText(["completed", "completed"]);
+  const jobPayload = JSON.parse(requests.find((request) =>
+    request.url === "/api/print/jobs" && request.method === "POST",
+  )!.body);
+  expect(jobPayload.sheet).toEqual(previewPayload.sheet);
+  expect(jobPayload.photos).toEqual(previewPayload.photos);
 });
 
 test("header opens the public Print Studio and marks the current page", async ({ page }) => {
@@ -455,6 +531,7 @@ test("print readiness requires a current preview and supported settings", async 
   expect(initialPreviewPayload).toEqual({
     settings: expect.objectContaining({ fitMode: "fit", paperSizeId: "4x6" }),
     softProof: true,
+    crop: { x: 0, y: 0, width: 1200, height: 1800 },
   });
   await expect(page.getByText(/below the 240 PPI guideline/i)).toBeVisible();
   await expect(page.getByRole("checkbox", { name: /borderless/i })).toBeDisabled();
@@ -480,10 +557,12 @@ test("print readiness requires a current preview and supported settings", async 
   expect(previewPayloads[1]).toEqual({
     settings: expect.objectContaining({ fitMode: "fill", paperSizeId: "4x6" }),
     softProof: true,
+    crop: { x: 0, y: 0, width: 1200, height: 1800 },
   });
   expect(previewPayloads[2]).toEqual({
     settings: expect.objectContaining({ fitMode: "fill", paperSizeId: "4x6" }),
     softProof: false,
+    crop: { x: 0, y: 0, width: 1200, height: 1800 },
   });
 });
 

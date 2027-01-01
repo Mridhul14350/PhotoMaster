@@ -109,6 +109,17 @@ class GDIPrintAdapter:
         progress: Callable[[int], None],
         cancelled: threading.Event,
     ) -> None:
+        self.submit_pages([page], settings, progress, cancelled)
+
+    def submit_pages(
+        self,
+        pages: list[Image.Image],
+        settings: PrintSettings,
+        progress: Callable[[int], None],
+        cancelled: threading.Event,
+    ) -> None:
+        if not pages:
+            raise AgentError("PRINT_SUBMISSION_FAILED", "The print job has no pages.", 400)
         with self._lock:
             dc = self._dc
             self._dc = None
@@ -159,26 +170,29 @@ class GDIPrintAdapter:
             dc.StartDoc("PhotoMaster print job")
             document_started = True
             progress(10)
-            abort_if_cancelled()
-            dc.StartPage()
-            progress(50)
-            abort_if_cancelled()
-            dib = self._imagewin.Dib(page)
-            # Printer DC coordinates start at the printable origin, not physical page origin.
-            dib.draw(
-                hdc,
-                (
-                    -offset_x,
-                    -offset_y,
-                    page.width - offset_x,
-                    page.height - offset_y,
-                ),
-            )
-            abort_if_cancelled()
-            dc.EndPage()
-            abort_if_cancelled()
-            progress(95)
+            for index, page in enumerate(pages):
+                abort_if_cancelled()
+                dc.StartPage()
+                progress(50 if len(pages) == 1 else 10 + round(80 * index / len(pages)))
+                abort_if_cancelled()
+                dib = self._imagewin.Dib(page)
+                # Printer DC coordinates start at the printable origin, not physical page origin.
+                dib.draw(
+                    hdc,
+                    (
+                        -offset_x,
+                        -offset_y,
+                        page.width - offset_x,
+                        page.height - offset_y,
+                    ),
+                )
+                abort_if_cancelled()
+                dc.EndPage()
+                abort_if_cancelled()
+                progress(95 if len(pages) == 1 else 10 + round(80 * (index + 1) / len(pages)))
             dc.EndDoc()
+            if len(pages) > 1:
+                progress(95)
             document_started = False
         except Exception as error:
             if isinstance(error, AgentError) and error.code in (
