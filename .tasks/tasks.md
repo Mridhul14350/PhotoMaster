@@ -17,3 +17,5 @@ Work on these tasks one at a time, only when explicitly requested. Research firs
 | 11 | Crop or trim photos to a selected aspect ratio. | Complete |
 | 12 | Allow the number of copies to be set. | Complete |
 | 13 | Add a print queue view with pause, resume, and cancel controls. | Complete |
+
+Task 13 review follow-up: uncertain spooler states remain indeterminate and are not offered for retry; completion is reported only when the spooler reports `JOB_STATUS_PRINTED`; N-up processing bounds retained source images. Physical-printer verification remains manual.
