@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "photomaster-print-agent"
+version = "0.1.0"
+description = "Windows-first local print-agent foundation for PhotoMaster"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi",
+    "uvicorn",
+    "Pillow",
+    "pywin32; sys_platform == 'win32'",
+]
+
+[project.scripts]
+photomaster-print = "photomaster_print.cli:main"
+
+[project.optional-dependencies]
+test = ["httpx"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

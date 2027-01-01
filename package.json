@@ -5,18 +5,18 @@
   "type": "module",
   "license": "MIT",
   "scripts": {
-    "dev": "vite --host 127.0.0.1 --port 4319",
-    "build": "tsc --noEmit && vite build && tsx scripts/prerender.ts",
-    "preview": "vite preview --host 127.0.0.1 --port 4319",
+    "dev": "vite --config apps/web/vite.config.ts --host 127.0.0.1 --port 4319",
+    "build": "tsc --noEmit && vite build --config apps/web/vite.config.ts && tsx apps/web/scripts/prerender.ts",
+    "preview": "vite preview --config apps/web/vite.config.ts --host 127.0.0.1 --port 4319",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test tests/core/*.test.ts",
+    "test": "tsx --test --test-concurrency=1 apps/web/tests/core/*.test.ts",
     "test:e2e": "pnpm build && playwright test",
-    "seo:audit": "tsx scripts/seo-audit.ts",
-    "indexnow": "tsx scripts/indexnow.ts",
-    "make:og": "tsx scripts/make-og.ts",
-    "make:icons": "tsx scripts/make-icons.ts",
-    "cli": "tsx src/node/cli.ts",
-    "mcp": "tsx src/node/mcp.ts"
+    "seo:audit": "tsx apps/web/scripts/seo-audit.ts",
+    "indexnow": "tsx apps/web/scripts/indexnow.ts",
+    "make:og": "tsx apps/web/scripts/make-og.ts",
+    "make:icons": "tsx apps/web/scripts/make-icons.ts",
+    "cli": "tsx tools/node-tools/src/cli.ts",
+    "mcp": "tsx tools/node-tools/src/mcp.ts"
   },
   "dependencies": {
     "react": "^19.2.0",

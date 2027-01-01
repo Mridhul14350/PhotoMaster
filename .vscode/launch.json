@@ -1,0 +1,39 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "PhotoMaster: Print Agent",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "photomaster_print",
+      "args": [
+        "serve",
+        "--allow-dev-origin"
+      ],
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}\\services\\print-agent",
+      "envFile": "${workspaceFolder}\\.env",
+      "env": {
+        "PYTHONPATH": "${workspaceFolder}\\services\\print-agent\\src"
+      }
+    },
+    {
+      "name": "PhotoMaster: Print Studio",
+      "type": "pwa-chrome",
+      "request": "launch",
+      "url": "http://127.0.0.1:4319/print-studio/",
+      "webRoot": "${workspaceFolder}\\apps\\web",
+      "preLaunchTask": "PhotoMaster: start UI"
+    }
+  ],
+  "compounds": [
+    {
+      "name": "PhotoMaster: UI + Print Agent",
+      "configurations": [
+        "PhotoMaster: Print Agent",
+        "PhotoMaster: Print Studio"
+      ],
+      "stopAll": true
+    }
+  ]
+}

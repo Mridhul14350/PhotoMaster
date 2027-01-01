@@ -21,3 +21,7 @@ playwright-report/
 *.mp3
 scratch/
 tmp/
+
+
+.pytest_cache
+__pycache__
