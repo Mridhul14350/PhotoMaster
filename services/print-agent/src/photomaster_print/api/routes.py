@@ -63,7 +63,13 @@ def _parse_settings(value: Any) -> PrintSettings:
         "colorOwner",
     }
     expansion_fields = {"borderlessExpansionId", "borderlessExpansionMm"}
-    if set(payload) not in (required, required | expansion_fields):
+    high_speed_fields = {"highSpeed"}
+    if set(payload) not in (
+        required,
+        required | expansion_fields,
+        required | high_speed_fields,
+        required | expansion_fields | high_speed_fields,
+    ):
         raise AgentError("INVALID_PRINT_SETTINGS", message, 400)
 
     text_fields = ("printerName", "paperSizeId", "mediaTypeId", "qualityId")
@@ -83,6 +89,9 @@ def _parse_settings(value: Any) -> PrintSettings:
     ):
         raise AgentError("INVALID_PRINT_SETTINGS", message, 400)
     if not isinstance(payload["borderless"], bool):
+        raise AgentError("INVALID_PRINT_SETTINGS", message, 400)
+    high_speed = payload.get("highSpeed")
+    if high_speed is not None and not isinstance(high_speed, bool):
         raise AgentError("INVALID_PRINT_SETTINGS", message, 400)
     expansion_id = payload.get("borderlessExpansionId")
     expansion_mm = payload.get("borderlessExpansionMm")
@@ -123,6 +132,7 @@ def _parse_settings(value: Any) -> PrintSettings:
         color_owner,
         expansion_id,
         float(expansion_mm) if expansion_mm is not None else None,
+        high_speed,
     )
 
 

@@ -196,6 +196,46 @@ def _gdi_adapter():
 
 
 class GdiComposerIntegrationTests(unittest.TestCase):
+    def test_applies_high_speed_only_as_an_explicit_job_override(self):
+        calls = []
+        printer = FakeWin32Print()
+        ui = FakeWin32Ui()
+        gui = FakeWin32Gui()
+        con = SimpleNamespace(
+            LOGPIXELSX=10,
+            LOGPIXELSY=11,
+            PHYSICALOFFSETX=12,
+            PHYSICALOFFSETY=13,
+            DMORIENT_LANDSCAPE=2,
+            DMORIENT_PORTRAIT=1,
+            DM_PAPERSIZE=1,
+            DM_ORIENTATION=2,
+            DM_MEDIATYPE=4,
+            DM_PRINTQUALITY=8,
+            DM_YRESOLUTION=16,
+        )
+        adapter = GDIPrintAdapter(
+            printer,
+            ui,
+            gui,
+            con,
+            FakeImageWin(),
+            high_speed_ticket_applier=lambda name, devmode, enabled: (
+                calls.append((name, devmode, enabled)) or devmode
+            ),
+        )
+        adapter._configured_devmode(GDI_SETTINGS)
+        self.assertEqual(calls, [])
+
+        override = replace(GDI_SETTINGS)
+        override.high_speed = True
+
+        configured = adapter._configured_devmode(override)
+
+        self.assertIs(calls[0][1], configured)
+        self.assertEqual(calls[0][0], override.printer_name)
+        self.assertTrue(calls[0][2])
+
     def test_job_validator_accepts_only_the_reported_borderless_media_option(self):
         with tempfile.TemporaryDirectory() as directory:
             capabilities = replace(

@@ -40,6 +40,16 @@ def borderless_selection_supported(
     )
 
 
+def high_speed_selection_supported(
+    capabilities: PrinterCapabilities,
+    settings: PrintSettings,
+) -> bool:
+    return settings.high_speed is None or (
+        isinstance(settings.high_speed, bool)
+        and capabilities.high_speed is not None
+    )
+
+
 class PrinterAdapter(ABC):
     @abstractmethod
     def list_printers(self) -> list[PrinterSummary]:
@@ -90,12 +100,19 @@ class PrinterService:
                 saved.paper_size_id,
                 saved.media_type_id,
             )
-            if not borderless_selection_supported(capabilities, saved):
+            borderless_supported = borderless_selection_supported(capabilities, saved)
+            high_speed_supported = high_speed_selection_supported(capabilities, saved)
+            if not borderless_supported or not high_speed_supported:
                 return replace(
                     saved,
-                    borderless=False,
-                    borderless_expansion_id=None,
-                    borderless_expansion_mm=None,
+                    borderless=saved.borderless if borderless_supported else False,
+                    borderless_expansion_id=(
+                        saved.borderless_expansion_id if borderless_supported else None
+                    ),
+                    borderless_expansion_mm=(
+                        saved.borderless_expansion_mm if borderless_supported else None
+                    ),
+                    high_speed=saved.high_speed if high_speed_supported else None,
                 )
             return saved
 
@@ -111,12 +128,19 @@ class PrinterService:
             settings.paper_size_id,
             settings.media_type_id,
         )
-        if not borderless_selection_supported(capabilities, settings):
+        borderless_supported = borderless_selection_supported(capabilities, settings)
+        high_speed_supported = high_speed_selection_supported(capabilities, settings)
+        if not borderless_supported or not high_speed_supported:
             return replace(
                 settings,
-                borderless=False,
-                borderless_expansion_id=None,
-                borderless_expansion_mm=None,
+                borderless=settings.borderless if borderless_supported else False,
+                borderless_expansion_id=(
+                    settings.borderless_expansion_id if borderless_supported else None
+                ),
+                borderless_expansion_mm=(
+                    settings.borderless_expansion_mm if borderless_supported else None
+                ),
+                high_speed=settings.high_speed if high_speed_supported else None,
             )
         return settings
 
@@ -155,25 +179,29 @@ class PrinterService:
             and any(option.id == settings.media_type_id for option in capabilities.media_types)
             and any(option.id == settings.quality_id for option in capabilities.quality_levels)
             and borderless_selection_supported(capabilities, settings)
+            and high_speed_selection_supported(capabilities, settings)
             and settings.color_owner is ColorOwner.DRIVER
             and ColorOwner.DRIVER in capabilities.color_owners
         )
         if not supported:
             if (
+                settings.high_speed is not None
+                and not high_speed_selection_supported(capabilities, settings)
+            ):
+                message = (
+                    "High speed / bidirectional printing is not supported for the selected paper and media."
+                )
+            elif (
                 settings.borderless
                 or settings.borderless_expansion_id is not None
                 or settings.borderless_expansion_mm is not None
             ):
-                raise AgentError(
-                    "UNSUPPORTED_PRINT_SETTINGS",
-                    "Borderless printing or its expansion is not supported for the selected paper and media.",
-                    400,
+                message = (
+                    "Borderless printing or its expansion is not supported for the selected paper and media."
                 )
-            raise AgentError(
-                "UNSUPPORTED_PRINT_SETTINGS",
-                "One or more selected settings are not supported by this printer.",
-                400,
-            )
+            else:
+                message = "One or more selected settings are not supported by this printer."
+            raise AgentError("UNSUPPORTED_PRINT_SETTINGS", message, 400)
 
         self.adapter.apply_settings(printer_name, settings)
         self.store.save_settings(printer_name, settings)

@@ -29,6 +29,8 @@ type FakeOptions = {
   borderlessCapabilities?: boolean;
   contextualBorderless?: boolean;
   contextualPreset?: boolean;
+  highSpeedCapabilities?: boolean;
+  contextualHighSpeed?: boolean;
 };
 
 async function fakeLoopback(page: Page, options: FakeOptions = {}) {
@@ -110,6 +112,9 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
         : options.borderlessCapabilities === true &&
           capabilityPaper === "4x6" &&
           capabilityMedia === "matte";
+      const supportsHighSpeed = options.highSpeedCapabilities === true &&
+        (!options.contextualHighSpeed ||
+          (capabilityPaper === "4x6" && capabilityMedia === "matte"));
       await route.fulfill({
         status: 200,
         headers: cors,
@@ -118,7 +123,7 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
           paperSizes: [{ id: "4x6", label: "4 × 6 in" }],
           mediaTypes: [
             { id: "matte", label: "Matte" },
-            ...(options.borderlessCapabilities || options.contextualBorderless
+            ...(options.borderlessCapabilities || options.contextualBorderless || options.contextualHighSpeed
               ? [{ id: "glossy", label: "Glossy" }]
               : []),
           ],
@@ -135,6 +140,13 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
             ],
             defaultBorderlessExpansionId: "driver-expansion-middle",
             borderlessDefault: false,
+          } : {}),
+          ...(supportsHighSpeed ? {
+            highSpeed: {
+              enabledOptionId: "driver-high-speed-on",
+              disabledOptionId: "driver-high-speed-off",
+              defaultEnabled: false,
+            },
           } : {}),
           colorOwners: ["app", "driver"],
         }),
@@ -329,6 +341,81 @@ test("quality uses semantic labels only when the driver reports them", async ({ 
     "value",
     "custom",
   );
+});
+
+test("high-speed toggle is hidden when the driver does not report it", async ({ page }) => {
+  await page.goto("/print-studio/");
+  await fakeLoopback(page);
+  await connectWithConfiguredAgent(page);
+
+  await expect(page.getByRole("checkbox", { name: "High speed / bidirectional" })).toHaveCount(0);
+  await expect(page.getByText(/high speed \/ bidirectional is unavailable.*driver default remains in effect/i))
+    .toBeVisible();
+});
+
+test("high-speed toggle starts at the driver default and carries its override", async ({ page }) => {
+  await page.goto("/print-studio/");
+  const requests = await fakeLoopback(page, { highSpeedCapabilities: true, previewDelayMs: 100 });
+  await connectWithConfiguredAgent(page);
+  const toggle = page.getByRole("checkbox", { name: "High speed / bidirectional" });
+  await expect(toggle).toBeVisible();
+  await expect(toggle).not.toBeChecked();
+  await expect(page.getByText(/enabling it may increase speed while reducing output quality/i))
+    .toBeVisible();
+
+  await choosePhotos(page, {
+    name: "synthetic-photo.jpg",
+    mimeType: "image/jpeg",
+    buffer: Buffer.from("synthetic image bytes"),
+  });
+  await expect(page.getByRole("button", { name: "Print photos one per page" })).toBeEnabled();
+  await toggle.check();
+  await expect(page.getByText(/preview updating/i)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Print photos one per page" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "Print photos one per page" })).toBeEnabled();
+  await page.getByRole("button", { name: "Print photos one per page" }).click();
+
+  const previewSettings = requests
+    .filter((request) => request.url.endsWith("/preview"))
+    .map((request) => JSON.parse(request.body).settings);
+  const jobSettings = JSON.parse(
+    requests.find((request) => request.url === "/api/print/jobs")?.body ?? "{}",
+  ).settings;
+  expect(previewSettings.at(-1).highSpeed).toBe(true);
+  expect(jobSettings.highSpeed).toBe(true);
+});
+
+test("high-speed override clears when refreshed media capabilities omit the setting", async ({ page }) => {
+  const requests = await fakeLoopback(page, {
+    highSpeedCapabilities: true,
+    contextualHighSpeed: true,
+    previewDelayMs: 50,
+  });
+  await page.goto("/print-studio/");
+  await connectWithConfiguredAgent(page);
+  await choosePhotos(page, {
+    name: "contextual-high-speed.jpg",
+    mimeType: "image/jpeg",
+    buffer: Buffer.from("synthetic image bytes"),
+  });
+
+  const toggle = page.getByRole("checkbox", { name: "High speed / bidirectional" });
+  await toggle.check();
+  await expect(page.getByRole("button", { name: "Print photos one per page" })).toBeEnabled();
+  await page.getByLabel("Media type", { exact: true }).selectOption("glossy");
+  await expect(toggle).toHaveCount(0);
+  await expect(page.getByRole("alert")).toContainText("High speed / bidirectional selection cleared");
+  await expect.poll(() => requests.some((request) =>
+    request.url.includes("/capabilities?") &&
+    new URL(`http://localhost${request.url}`).searchParams.get("mediaTypeId") === "glossy",
+  )).toBe(true);
+  await expect(page.getByRole("button", { name: "Print photos one per page" })).toBeEnabled();
+
+  const lastPreview = requests
+    .filter((request) => request.url.endsWith("/preview"))
+    .map((request) => JSON.parse(request.body).settings)
+    .at(-1);
+  expect(lastPreview.highSpeed).toBeNull();
 });
 
 test("borderless uses the reported expansion and clears it when the media changes", async ({ page }) => {

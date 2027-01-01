@@ -24,7 +24,11 @@ from .models import (
     RenderingIntent,
     SheetLayout,
 )
-from .printers.base import PrinterService, borderless_selection_supported
+from .printers.base import (
+    PrinterService,
+    borderless_selection_supported,
+    high_speed_selection_supported,
+)
 from .printers.gdi import PrintAdapter
 from .storage import StateStore
 
@@ -229,19 +233,28 @@ class JobService:
             and any(item.id == settings.media_type_id for item in capabilities.media_types)
             and any(item.id == settings.quality_id for item in capabilities.quality_levels)
             and borderless_selection_supported(capabilities, settings)
+            and high_speed_selection_supported(capabilities, settings)
             and settings.color_owner is ColorOwner.DRIVER
             and ColorOwner.DRIVER in capabilities.color_owners
         )
         if not supported:
-            message = (
-                "Borderless printing or its expansion is not supported for the selected paper and media."
-                if (
-                    settings.borderless
-                    or settings.borderless_expansion_id is not None
-                    or settings.borderless_expansion_mm is not None
+            if (
+                settings.high_speed is not None
+                and not high_speed_selection_supported(capabilities, settings)
+            ):
+                message = (
+                    "High speed / bidirectional printing is not supported for the selected paper and media."
                 )
-                else "One or more selected settings are not supported by this printer."
-            )
+            elif (
+                settings.borderless
+                or settings.borderless_expansion_id is not None
+                or settings.borderless_expansion_mm is not None
+            ):
+                message = (
+                    "Borderless printing or its expansion is not supported for the selected paper and media."
+                )
+            else:
+                message = "One or more selected settings are not supported by this printer."
             raise AgentError(
                 "UNSUPPORTED_PRINT_SETTINGS",
                 message,

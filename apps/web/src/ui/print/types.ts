@@ -31,6 +31,7 @@ export type PrintSettings = {
   borderless: boolean;
   borderlessExpansionId?: string | null;
   borderlessExpansionMm?: number | null;
+  highSpeed?: boolean | null;
   profileId: string | null;
   renderingIntent:
     | "perceptual"
@@ -83,7 +84,13 @@ export type PrinterCapabilities = {
   borderlessExpansions?: BorderlessExpansionOption[];
   defaultBorderlessExpansionId?: string | null;
   borderlessDefault?: boolean;
+  highSpeed?: HighSpeedCapability | null;
   colorOwners: ("app" | "driver")[];
+};
+export type HighSpeedCapability = {
+  enabledOptionId: string;
+  disabledOptionId: string;
+  defaultEnabled: boolean;
 };
 
 export type Profile = {

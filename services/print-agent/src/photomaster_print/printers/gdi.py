@@ -11,7 +11,7 @@ from PIL import Image
 
 from ..errors import AgentError
 from ..models import PrintSettings
-from .windows import _apply_print_ticket_expansion
+from .windows import _apply_print_ticket_expansion, _apply_print_ticket_high_speed
 
 
 _RESOLUTION = re.compile(r"^resolution:(\d+)x(\d+)$")
@@ -42,6 +42,7 @@ class GDIPrintAdapter:
         win32con_module=None,
         imagewin_module=None,
         borderless_ticket_applier: Callable[[str, object, str], object] | None = None,
+        high_speed_ticket_applier: Callable[[str, object, bool], object] | None = None,
     ) -> None:
         try:
             if win32print_module is None:
@@ -68,6 +69,9 @@ class GDIPrintAdapter:
         self._imagewin = imagewin_module
         self._borderless_ticket_applier = (
             borderless_ticket_applier or _apply_print_ticket_expansion
+        )
+        self._high_speed_ticket_applier = (
+            high_speed_ticket_applier or _apply_print_ticket_high_speed
         )
         self.can_cancel = callable(getattr(self._win32print, "SetAbortProc", None))
         self._lock = threading.Lock()
@@ -319,6 +323,25 @@ class GDIPrintAdapter:
         devmode.Fields = devmode.Fields | fields
         if settings.borderless:
             devmode = self._apply_borderless_ticket(settings, devmode)
+        if settings.high_speed is not None:
+            if not isinstance(settings.high_speed, bool):
+                raise AgentError(
+                    "UNSUPPORTED_PRINT_SETTINGS",
+                    "The selected high-speed setting is invalid.",
+                    400,
+                )
+            try:
+                devmode = self._high_speed_ticket_applier(
+                    settings.printer_name,
+                    devmode,
+                    settings.high_speed,
+                )
+            except Exception as error:
+                raise AgentError(
+                    "UNSUPPORTED_PRINT_SETTINGS",
+                    "The selected high-speed setting is not supported for this paper and media.",
+                    400,
+                ) from error
         return devmode
 
     def _apply_borderless_ticket(self, settings: PrintSettings, devmode):

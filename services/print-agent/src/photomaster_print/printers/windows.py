@@ -15,6 +15,7 @@ from ..models import (
     BorderlessExpansionOption,
     ColorOwner,
     FitMode,
+    HighSpeedCapability,
     PaperSizeOption,
     PrintOption,
     PrintSettings,
@@ -277,6 +278,114 @@ def _borderless_capability_data(
             pass
 
     return supports_borderless, options, default_expansion_id, borderless_default
+
+
+def _high_speed_capability_data(
+    capabilities_xml: bytes | str | None,
+    default_ticket_xml: bytes | str | None,
+) -> HighSpeedCapability | None:
+    if not capabilities_xml or not default_ticket_xml:
+        return None
+    try:
+        capabilities_root = ElementTree.fromstring(capabilities_xml)
+        default_root = ElementTree.fromstring(default_ticket_xml)
+    except (ElementTree.ParseError, TypeError, ValueError):
+        return None
+
+    capabilities_namespaces = _xml_namespaces(capabilities_xml)
+    default_namespaces = _xml_namespaces(default_ticket_xml)
+
+    def token(value: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", value.lower())
+
+    enabled_tokens = {
+        "on",
+        "true",
+        "enabled",
+        "enable",
+        "yes",
+        "bidirectional",
+        "highspeed",
+    }
+    disabled_tokens = {
+        "off",
+        "false",
+        "disabled",
+        "disable",
+        "no",
+        "unidirectional",
+        "normal",
+        "normalspeed",
+    }
+    candidates = []
+    for feature in capabilities_root.iter():
+        if _local_name(feature.tag) != "Feature":
+            continue
+        feature_name = _schema_name(feature.attrib.get("name", ""), capabilities_namespaces)
+        if feature_name is None:
+            continue
+        display_name = _property_text(feature, "DisplayName", capabilities_namespaces) or ""
+        feature_tokens = (token(feature_name[1]), token(display_name))
+        if not any("highspeed" in value or "bidirectional" in value for value in feature_tokens):
+            continue
+
+        mapped_options: dict[bool, str] = {}
+        ambiguous = False
+        for option in feature:
+            if _local_name(option.tag) != "Option":
+                continue
+            option_name = _schema_name(option.attrib.get("name", ""), capabilities_namespaces)
+            if option_name is None:
+                continue
+            option_label = _property_text(option, "DisplayName", capabilities_namespaces) or ""
+            option_tokens = {token(option_name[1]), token(option_label)}
+            values = set()
+            for value in option_tokens:
+                if value in enabled_tokens:
+                    values.add(True)
+                if value in disabled_tokens:
+                    values.add(False)
+            if len(values) > 1:
+                ambiguous = True
+                break
+            if values:
+                enabled = values.pop()
+                if enabled in mapped_options:
+                    ambiguous = True
+                    break
+                mapped_options[enabled] = _encode_ticket_option(feature_name, option_name)
+        if not ambiguous and len(mapped_options) == 2:
+            candidates.append((feature_name, mapped_options))
+    if len(candidates) != 1:
+        return None
+
+    feature_name, options = candidates[0]
+    default_option = None
+    for feature in default_root.iter():
+        if (
+            _local_name(feature.tag) != "Feature"
+            or _schema_name(feature.attrib.get("name", ""), default_namespaces) != feature_name
+        ):
+            continue
+        for option in feature:
+            if _local_name(option.tag) != "Option":
+                continue
+            option_name = _schema_name(option.attrib.get("name", ""), default_namespaces)
+            if option_name is not None:
+                default_option = _encode_ticket_option(feature_name, option_name)
+                break
+        break
+    default_enabled = next(
+        (enabled for enabled, option_id in options.items() if option_id == default_option),
+        None,
+    )
+    if default_enabled is None:
+        return None
+    return HighSpeedCapability(
+        enabled_option_id=options[True],
+        disabled_option_id=options[False],
+        default_enabled=default_enabled,
+    )
 
 
 def _devmode_buffer(devmode):
@@ -683,6 +792,43 @@ def _apply_print_ticket_expansion(printer_name: str, devmode, option_id: str):
     )
     if not support or selected is None:
         raise OSError("The selected borderless expansion is not supported for this paper and media.")
+    return _apply_print_ticket_option(
+        printer_name,
+        devmode,
+        option_id,
+        require_borderless=True,
+    )
+
+
+def _apply_print_ticket_high_speed(printer_name: str, devmode, enabled: bool):
+    if os.name != "nt":
+        raise OSError("Windows PrintTicket APIs are unavailable.")
+    base_ticket = _devmode_to_print_ticket_xml(printer_name, devmode)
+    capabilities = _query_print_capabilities_xml(printer_name, devmode)
+    setting = _high_speed_capability_data(capabilities, base_ticket)
+    option_id = None
+    if setting is not None:
+        option_id = (
+            setting.enabled_option_id if enabled else setting.disabled_option_id
+        )
+    if option_id is None:
+        raise OSError("The selected high-speed setting is not supported for this paper and media.")
+    return _apply_print_ticket_option(printer_name, devmode, option_id)
+
+
+def _apply_print_ticket_option(
+    printer_name: str,
+    devmode,
+    option_id: str,
+    *,
+    require_borderless: bool = False,
+):
+    option_info = _decode_ticket_option(option_id)
+    if option_info is None:
+        raise OSError("The requested PrintTicket option is invalid.")
+    base_ticket = _devmode_to_print_ticket_xml(printer_name, devmode)
+    if base_ticket is None:
+        raise OSError("The printer did not provide job settings for this PrintTicket option.")
 
     state = None
     streams = []
@@ -737,7 +883,14 @@ def _apply_print_ticket_expansion(printer_name: str, devmode, option_id: str):
             )
             for feature in merged_root.iter()
         ):
-            raise OSError("The printer did not retain the requested expansion value.")
+            raise OSError("The printer did not retain the requested PrintTicket option.")
+        if require_borderless and not _feature_option(
+            merged_root,
+            (_PRINT_SCHEMA_KEYWORDS, "PageBorderless"),
+            (_PRINT_SCHEMA_KEYWORDS, "Borderless"),
+            merged_namespaces,
+        ):
+            raise OSError("The printer did not retain the requested borderless setting.")
 
         convert = prntvpt.PTConvertPrintTicketToDevMode
         convert.argtypes = [
@@ -788,6 +941,7 @@ class WindowsPrinterAdapter(PrinterAdapter):
         win32con_module=None,
         print_ticket_query: Callable[[str, object], bytes | str | None] | None = None,
         print_ticket_apply: Callable[[str, object, str], object] | None = None,
+        high_speed_ticket_apply: Callable[[str, object, bool], object] | None = None,
     ) -> None:
         try:
             if win32print_module is None:
@@ -811,6 +965,11 @@ class WindowsPrinterAdapter(PrinterAdapter):
             print_ticket_apply
             if print_ticket_apply is not None
             else _apply_print_ticket_expansion
+        )
+        self._high_speed_ticket_apply = (
+            high_speed_ticket_apply
+            if high_speed_ticket_apply is not None
+            else _apply_print_ticket_high_speed
         )
         self._settings: dict[str, PrintSettings] = {}
 
@@ -962,6 +1121,10 @@ class WindowsPrinterAdapter(PrinterAdapter):
         default_ticket_xml = None
         if context_is_valid:
             try:
+                default_ticket_xml = _devmode_to_print_ticket_xml(
+                    printer_name,
+                    context_devmode,
+                )
                 if self._print_ticket_query is not None:
                     borderless_xml = self._print_ticket_query(
                         printer_name,
@@ -969,10 +1132,6 @@ class WindowsPrinterAdapter(PrinterAdapter):
                     )
                 else:
                     borderless_xml = _query_print_capabilities_xml(
-                        printer_name,
-                        context_devmode,
-                    )
-                    default_ticket_xml = _devmode_to_print_ticket_xml(
                         printer_name,
                         context_devmode,
                     )
@@ -986,6 +1145,29 @@ class WindowsPrinterAdapter(PrinterAdapter):
             default_expansion_id,
             borderless_default,
         ) = _borderless_capability_data(borderless_xml, default_ticket_xml)
+        high_speed = _high_speed_capability_data(borderless_xml, default_ticket_xml)
+        if high_speed is not None:
+            for enabled in (True, False):
+                try:
+                    if has_context:
+                        candidate_record = self._printer_record(printer_name)
+                        candidate_devmode = self._context_devmode(
+                            candidate_record.get("pDevMode"),
+                            paper_size_id,
+                            media_type_id,
+                        )
+                    else:
+                        candidate_devmode = self._printer_record(printer_name).get("pDevMode")
+                    if candidate_devmode is None:
+                        raise OSError("The selected paper and media cannot be applied.")
+                    self._high_speed_ticket_apply(
+                        printer_name,
+                        candidate_devmode,
+                        enabled,
+                    )
+                except Exception:
+                    high_speed = None
+                    break
         paper_id = self._devmode_value(context_devmode, "PaperSize")
         media_id = self._devmode_value(context_devmode, "MediaType")
         applied_expansions = []
@@ -1035,6 +1217,7 @@ class WindowsPrinterAdapter(PrinterAdapter):
             borderless_expansions=applied_expansions,
             default_borderless_expansion_id=default_expansion_id,
             borderless_default=borderless_default,
+            high_speed=high_speed,
         )
 
     def _context_devmode(

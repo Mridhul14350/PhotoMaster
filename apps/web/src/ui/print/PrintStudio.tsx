@@ -20,6 +20,7 @@ import type {
   PrintPreset,
   PrintSettings,
   BorderlessExpansionOption,
+  HighSpeedCapability,
   SheetLayout,
   PrinterCapabilities,
   PrinterSummary,
@@ -56,6 +57,22 @@ const hasSupportedBorderlessSelection = (
     option.amountMm > 0 &&
     option.amountMm === settings.borderlessExpansionMm
   );
+const isHighSpeedCapability = (value: unknown): value is HighSpeedCapability =>
+  typeof value === "object" &&
+  value !== null &&
+  "enabledOptionId" in value &&
+  typeof value.enabledOptionId === "string" &&
+  value.enabledOptionId.length > 0 &&
+  "disabledOptionId" in value &&
+  typeof value.disabledOptionId === "string" &&
+  value.disabledOptionId.length > 0 &&
+  value.enabledOptionId !== value.disabledOptionId &&
+  "defaultEnabled" in value &&
+  typeof value.defaultEnabled === "boolean";
+const hasSupportedHighSpeedSelection = (
+  capabilities: PrinterCapabilities,
+  settings: PrintSettings,
+) => settings.highSpeed == null || isHighSpeedCapability(capabilities.highSpeed);
 const sheetPreviewKey = (
   settings: PrintSettings,
   softProof: boolean,
@@ -195,7 +212,11 @@ export function PrintStudio() {
         if (attempt !== attemptId.current) return;
         setCapabilities(availableCapabilities);
         setLoadedCapabilityContext(capabilityContextKey(printerSettings));
-        setSettings(printerSettings);
+        setSettings(
+          hasSupportedHighSpeedSelection(availableCapabilities, printerSettings)
+            ? printerSettings
+            : { ...printerSettings, highSpeed: null },
+        );
       } else {
         setCapabilities(null);
         setLoadedCapabilityContext(null);
@@ -466,7 +487,11 @@ export function PrintStudio() {
       if (request !== capabilityAttemptId.current) return;
       setCapabilities(nextCapabilities);
       setLoadedCapabilityContext(capabilityContextKey(nextSettings));
-      setSettings(nextSettings);
+      setSettings(
+        hasSupportedHighSpeedSelection(nextCapabilities, nextSettings)
+          ? nextSettings
+          : { ...nextSettings, highSpeed: null },
+      );
     } catch (error) {
       if (request !== capabilityAttemptId.current) return;
       setActionError(`Could not load settings for ${printerName}. ${messageOf(error)}`);
@@ -496,23 +521,30 @@ export function PrintStudio() {
       if (request !== capabilityAttemptId.current) return;
       setCapabilities(nextCapabilities);
       setLoadedCapabilityContext(context);
-      if (hasSupportedBorderlessSelection(nextCapabilities, next)) return;
+      const borderlessSupported = hasSupportedBorderlessSelection(nextCapabilities, next);
+      const highSpeedSupported = hasSupportedHighSpeedSelection(nextCapabilities, next);
+      if (borderlessSupported && highSpeedSupported) return;
 
       setSettings((current) => {
         if (!current || capabilityContextKey(current) !== context) return current;
-        if (
-          !current.borderless &&
-          current.borderlessExpansionId === null &&
-          current.borderlessExpansionMm === null
-        ) return current;
+        const keepBorderless = hasSupportedBorderlessSelection(nextCapabilities, current);
+        const keepHighSpeed = hasSupportedHighSpeedSelection(nextCapabilities, current);
+        if (keepBorderless && keepHighSpeed) return current;
         return {
           ...current,
-          borderless: false,
-          borderlessExpansionId: null,
-          borderlessExpansionMm: null,
+          ...(!keepBorderless ? {
+            borderless: false,
+            borderlessExpansionId: null,
+            borderlessExpansionMm: null,
+          } : {}),
+          ...(!keepHighSpeed ? { highSpeed: null } : {}),
         };
       });
-      if (next.borderless) {
+      if (next.highSpeed != null && !highSpeedSupported) {
+        setActionError(
+          "High speed / bidirectional selection cleared because the new paper and media do not report that setting.",
+        );
+      } else if (next.borderless) {
         setActionError(
           "Borderless selection cleared because the new paper and media do not have a matching driver capability.",
         );
@@ -522,7 +554,12 @@ export function PrintStudio() {
       setLoadedCapabilityContext(null);
       setSettings((current) => {
         if (!current || capabilityContextKey(current) !== context) return current;
-        if (!current.borderless && current.borderlessExpansionId === null && current.borderlessExpansionMm === null) {
+        if (
+          !current.borderless &&
+          current.borderlessExpansionId === null &&
+          current.borderlessExpansionMm === null &&
+          current.highSpeed == null
+        ) {
           return current;
         }
         return {
@@ -530,6 +567,7 @@ export function PrintStudio() {
           borderless: false,
           borderlessExpansionId: null,
           borderlessExpansionMm: null,
+          highSpeed: null,
         };
       });
       setActionError(`Could not refresh printer capabilities. ${messageOf(error)}`);
@@ -569,6 +607,10 @@ export function PrintStudio() {
     settings.paperSizeId === capabilities.borderlessPaperSizeId &&
     settings.mediaTypeId === capabilities.borderlessMediaTypeId
   );
+  const currentHighSpeed =
+    capabilitiesMatchSettings && isHighSpeedCapability(capabilities?.highSpeed)
+      ? capabilities.highSpeed
+      : null;
   const borderlessOptions: BorderlessExpansionOption[] = currentBorderlessSupported
     ? (capabilities?.borderlessExpansions ?? []).filter((option) =>
         typeof option.amountMm === "number" &&
@@ -582,6 +624,9 @@ export function PrintStudio() {
       option.amountMm === settings?.borderlessExpansionMm,
   );
   const borderlessReady = !settings?.borderless || !!selectedBorderlessOption;
+  const highSpeedReady =
+    settings?.highSpeed == null ||
+    (typeof settings.highSpeed === "boolean" && currentHighSpeed !== null);
   const canPrint =
     connection === "connected" &&
     !!api &&
@@ -596,6 +641,7 @@ export function PrintStudio() {
     !!settings.qualityId &&
     !!settings.colorOwner &&
     borderlessReady &&
+    highSpeedReady &&
     !batchBusy &&
     (outputMode === "n-up"
       ? sheetReady && !!sheetSelection
@@ -1357,6 +1403,35 @@ export function PrintStudio() {
             {!currentBorderlessSupported && (
               <p className="print-muted-copy">
                 Borderless printing is unavailable for the selected paper and media; the driver default remains in effect.
+              </p>
+            )}
+            {currentHighSpeed ? (
+              <>
+                <label className="print-check-control">
+                  <input
+                    type="checkbox"
+                    checked={
+                      typeof settings?.highSpeed === "boolean"
+                        ? settings.highSpeed
+                        : currentHighSpeed.defaultEnabled
+                    }
+                    disabled={!capabilitiesMatchSettings}
+                    onChange={(event) => updateSettings({ highSpeed: event.target.checked })}
+                    aria-label="High speed / bidirectional"
+                  />
+                  High speed / bidirectional
+                </label>
+                <p className="print-muted-copy">
+                  Enabling it may increase speed while reducing output quality.
+                </p>
+              </>
+            ) : capabilitiesMatchSettings ? (
+              <p className="print-muted-copy">
+                High speed / bidirectional is unavailable for the selected paper and media; the driver default remains in effect.
+              </p>
+            ) : (
+              <p className="print-muted-copy">
+                High speed / bidirectional is available only when reported by the selected printer and media.
               </p>
             )}
             {currentBorderlessSupported && (

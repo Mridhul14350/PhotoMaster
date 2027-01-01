@@ -275,6 +275,26 @@ class PrintApiTests(unittest.TestCase):
         self.assertIsNone(self.application.previews.calls[0][4])
         self.assertNotIn(self.token, response.text)
 
+    def test_high_speed_override_is_carried_through_preview_and_job_settings(self):
+        settings = SETTINGS.to_dict()
+        settings["highSpeed"] = True
+
+        preview = self.client.post(
+            f"/api/images/{IMAGE.id}/preview",
+            headers=self.headers,
+            json={"settings": settings, "softProof": False},
+        )
+        job = self.client.post(
+            "/api/print/jobs",
+            headers=self.headers,
+            json={"imageId": IMAGE.id, "settings": settings},
+        )
+
+        self.assertEqual(preview.status_code, 200)
+        self.assertEqual(job.status_code, 200)
+        self.assertTrue(self.application.previews.calls[0][2].high_speed)
+        self.assertTrue(self.application.jobs.calls[0][2].high_speed)
+
     def test_preview_and_job_routes_forward_the_crop_rectangle(self):
         crop = {"x": 20, "y": 30, "width": 600, "height": 900}
         preview = self.client.post(

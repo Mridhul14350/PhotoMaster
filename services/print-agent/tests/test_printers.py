@@ -163,6 +163,36 @@ class PrinterServiceTests(unittest.TestCase):
                 self.assertEqual(self.adapter.applied, [])
                 self.assertIsNone(self.store.get_settings("Photo Printer"))
 
+    def test_saved_high_speed_is_cleared_when_driver_no_longer_reports_support(self):
+        saved = replace(SETTINGS)
+        saved.high_speed = True
+        self.store.save_settings("Photo Printer", saved)
+
+        current = self.service.get_settings("Photo Printer")
+
+        self.assertIsNone(current.high_speed)
+
+    def test_high_speed_override_round_trips_local_settings(self):
+        self.assertNotIn("highSpeed", SETTINGS.to_dict())
+        saved = replace(SETTINGS)
+        saved.high_speed = False
+        self.store.save_settings("Photo Printer", saved)
+
+        restored = self.store.get_settings("Photo Printer")
+
+        self.assertEqual(restored, saved)
+
+    def test_rejects_unsupported_high_speed_before_apply_or_persist(self):
+        unsupported = replace(SETTINGS)
+        unsupported.high_speed = True
+
+        with self.assertRaises(AgentError) as raised:
+            self.service.save_settings("Photo Printer", unsupported)
+
+        self.assertEqual(raised.exception.code, "UNSUPPORTED_PRINT_SETTINGS")
+        self.assertEqual(self.adapter.applied, [])
+        self.assertIsNone(self.store.get_settings("Photo Printer"))
+
     def test_driver_borderless_claim_is_not_exposed_or_saved_as_agent_support(self):
         self.adapter.capabilities = replace(CAPABILITIES, supports_borderless=True)
         borderless = replace(SETTINGS, borderless=True)
@@ -523,6 +553,61 @@ class WindowsPrinterAdapterTests(unittest.TestCase):
         adapter = WindowsPrinterAdapter(self.api, FakeWin32Con, lambda _, _devmode: None)
 
         self.assertFalse(adapter.get_capabilities("Photo Printer").supports_borderless)
+
+    def test_high_speed_preserves_driver_default_when_unsupported(self):
+        capabilities = self.adapter.get_capabilities("Photo Printer")
+        settings = self.adapter.get_settings("Photo Printer")
+
+        self.assertIsNone(capabilities.high_speed)
+        self.assertIsNone(settings.high_speed)
+
+    def test_reports_high_speed_only_for_explicit_driver_setting_and_default(self):
+        capabilities_xml = b"""\
+            <psf:PrintCapabilities
+                xmlns:psf="http://schemas.microsoft.com/windows/2003/08/printing/printschemaframework"
+                xmlns:psk="http://schemas.microsoft.com/windows/2003/08/printing/printschemakeywords"
+                xmlns:vendor="urn:printer-vendor">
+              <psf:Feature name="vendor:HighSpeedPrinting">
+                <psf:Option name="vendor:On" />
+                <psf:Option name="vendor:Off" />
+              </psf:Feature>
+            </psf:PrintCapabilities>
+        """
+        default_ticket_xml = b"""\
+            <psf:PrintTicket
+                xmlns:psf="http://schemas.microsoft.com/windows/2003/08/printing/printschemaframework"
+                xmlns:vendor="urn:printer-vendor">
+              <psf:Feature name="vendor:HighSpeedPrinting">
+                <psf:Option name="vendor:Off" />
+              </psf:Feature>
+            </psf:PrintTicket>
+        """
+        adapter = WindowsPrinterAdapter(
+            self.api,
+            FakeWin32Con,
+            lambda _, _devmode: capabilities_xml,
+            lambda _, devmode, _option_id: devmode,
+            lambda _, devmode, _enabled: devmode,
+        )
+
+        with patch(
+            "photomaster_print.printers.windows._devmode_to_print_ticket_xml",
+            return_value=default_ticket_xml,
+        ):
+            capabilities = adapter.get_capabilities("Photo Printer", "119", "1")
+
+        self.assertIsNotNone(capabilities.high_speed)
+        self.assertFalse(capabilities.high_speed.default_enabled)
+        self.assertTrue(capabilities.high_speed.enabled_option_id.startswith("pt:"))
+        self.assertTrue(capabilities.high_speed.disabled_option_id.startswith("pt:"))
+        self.assertEqual(
+            capabilities.to_dict()["highSpeed"],
+            {
+                "enabledOptionId": capabilities.high_speed.enabled_option_id,
+                "disabledOptionId": capabilities.high_speed.disabled_option_id,
+                "defaultEnabled": False,
+            },
+        )
 
     def test_reads_driver_default_settings_without_inventing_paper_geometry(self):
         self.assertEqual(

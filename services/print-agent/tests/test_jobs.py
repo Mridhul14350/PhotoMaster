@@ -259,6 +259,17 @@ class JobServiceTests(unittest.TestCase):
         self.assertEqual(self.adapter.submitted, [])
         self.assertFalse(self.adapter.resolution_entered.is_set())
 
+    def test_unsupported_high_speed_is_rejected_before_job_is_queued(self):
+        unsupported = replace(SETTINGS)
+        unsupported.high_speed = True
+
+        with self.assertRaises(AgentError) as raised:
+            self.service.create(self.image_id, unsupported)
+
+        self.assertEqual(raised.exception.code, "UNSUPPORTED_PRINT_SETTINGS")
+        self.assertIsNone(self.service._active_job_id)
+        self.assertFalse(self.adapter.resolution_entered.is_set())
+
     def test_driver_borderless_claim_is_rejected_before_job_is_queued(self):
         self.printers.capabilities = replace(CAPABILITIES, supports_borderless=True)
 
