@@ -25,6 +25,7 @@ const settings: PrintSettings = {
   profileId: null,
   renderingIntent: "perceptual",
   colorOwner: "driver",
+  colorModeId: "driver-black-and-white",
 };
 
 const metadata: ImageMetadata = {
@@ -75,6 +76,13 @@ test("adds bearer authorization to protected requests", async () => {
       qualityLevels: [{ id: "high", label: "High" }],
       supportsBorderless: true,
       colorOwners: ["driver"],
+      colorMode: {
+        modes: [
+          { id: "driver-color", label: "Color", semanticLabel: "Color" },
+          { id: "driver-black-and-white", label: "Grayscale", semanticLabel: "Black and white" },
+        ],
+        defaultModeId: "driver-color",
+      },
     }),
     jsonResponse(settings),
     new Response(null, { status: 204 }),

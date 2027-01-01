@@ -18,6 +18,7 @@ const SETTINGS = {
   profileId: "profile-1",
   renderingIntent: "perceptual",
   colorOwner: "driver",
+  colorModeId: null,
 } as const;
 
 type FakeOptions = {
@@ -31,6 +32,9 @@ type FakeOptions = {
   contextualPreset?: boolean;
   highSpeedCapabilities?: boolean;
   contextualHighSpeed?: boolean;
+  colorModeCapabilities?: boolean;
+  monochromeOnly?: boolean;
+  contextualColorMode?: boolean;
 };
 
 async function fakeLoopback(page: Page, options: FakeOptions = {}) {
@@ -115,6 +119,9 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
       const supportsHighSpeed = options.highSpeedCapabilities === true &&
         (!options.contextualHighSpeed ||
           (capabilityPaper === "4x6" && capabilityMedia === "matte"));
+      const supportsColorMode = options.colorModeCapabilities === true &&
+        (!options.contextualColorMode ||
+          (capabilityPaper === "4x6" && capabilityMedia === "matte"));
       await route.fulfill({
         status: 200,
         headers: cors,
@@ -123,7 +130,7 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
           paperSizes: [{ id: "4x6", label: "4 × 6 in" }],
           mediaTypes: [
             { id: "matte", label: "Matte" },
-            ...(options.borderlessCapabilities || options.contextualBorderless || options.contextualHighSpeed
+            ...(options.borderlessCapabilities || options.contextualBorderless || options.contextualHighSpeed || options.contextualColorMode
               ? [{ id: "glossy", label: "Glossy" }]
               : []),
           ],
@@ -146,6 +153,23 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
               enabledOptionId: "driver-high-speed-on",
               disabledOptionId: "driver-high-speed-off",
               defaultEnabled: false,
+            },
+          } : {}),
+          ...(supportsColorMode ? {
+            colorMode: {
+              modes: [
+                { id: "driver-color", label: "Color", semanticLabel: "Color" },
+                { id: "driver-black-and-white", label: "Grayscale", semanticLabel: "Black and white" },
+                { id: "driver-monochrome", label: "Monochrome", semanticLabel: "Black and white" },
+              ],
+              defaultModeId: "driver-color",
+            },
+          } : options.monochromeOnly ? {
+            colorMode: {
+              modes: [
+                { id: "driver-black-and-white", label: "Monochrome", semanticLabel: "Black and white" },
+              ],
+              defaultModeId: "driver-black-and-white",
             },
           } : {}),
           colorOwners: ["app", "driver"],
@@ -351,6 +375,86 @@ test("high-speed toggle is hidden when the driver does not report it", async ({ 
   await expect(page.getByRole("checkbox", { name: "High speed / bidirectional" })).toHaveCount(0);
   await expect(page.getByText(/high speed \/ bidirectional is unavailable.*driver default remains in effect/i))
     .toBeVisible();
+});
+
+test("color mode uses the driver default and carries the selected driver option", async ({ page }) => {
+  const requests = await fakeLoopback(page, { colorModeCapabilities: true, previewDelayMs: 50 });
+  await page.goto("/print-studio/");
+  await connectWithConfiguredAgent(page);
+  await choosePhotos(page, {
+    name: "color-mode.jpg",
+    mimeType: "image/jpeg",
+    buffer: Buffer.from("synthetic image bytes"),
+  });
+
+  const colorMode = page.getByLabel("Color mode");
+  await expect(colorMode).toBeVisible();
+  await expect(colorMode).toHaveValue("");
+  await expect(colorMode.getByRole("option", { name: /Driver default/ })).toHaveAttribute(
+    "value",
+    "",
+  );
+  await expect(colorMode.getByRole("option", { name: "Color", exact: true }))
+    .toHaveAttribute("value", "driver-color");
+  await expect(colorMode.getByRole("option", { name: "Black and white (Grayscale)", exact: true }))
+    .toHaveAttribute("value", "driver-black-and-white");
+  await expect(colorMode.getByRole("option", { name: "Black and white (Monochrome)", exact: true }))
+    .toHaveAttribute("value", "driver-monochrome");
+
+  await colorMode.selectOption("driver-black-and-white");
+  await expect(page.getByRole("button", { name: "Print photos one per page" })).toBeEnabled();
+  await page.getByRole("button", { name: "Print photos one per page" }).click();
+
+  const previewSettings = requests
+    .filter((request) => request.url.endsWith("/preview"))
+    .map((request) => JSON.parse(request.body).settings);
+  const jobSettings = JSON.parse(
+    requests.find((request) => request.url === "/api/print/jobs")?.body ?? "{}",
+  ).settings;
+  expect(previewSettings.at(-1).colorModeId).toBe("driver-black-and-white");
+  expect(jobSettings.colorModeId).toBe("driver-black-and-white");
+});
+
+test("color mode selector is hidden when the driver reports monochrome only", async ({ page }) => {
+  await page.goto("/print-studio/");
+  await fakeLoopback(page, { monochromeOnly: true });
+  await connectWithConfiguredAgent(page);
+
+  await expect(page.getByLabel("Color mode")).toHaveCount(0);
+  await expect(page.getByText(/color mode is unavailable.*driver default remains in effect/i))
+    .toBeVisible();
+});
+
+test("color-mode override is cleared when refreshed media capabilities omit both modes", async ({ page }) => {
+  const requests = await fakeLoopback(page, {
+    highSpeedCapabilities: true,
+    contextualHighSpeed: true,
+    colorModeCapabilities: true,
+    contextualColorMode: true,
+    previewDelayMs: 50,
+  });
+  await page.goto("/print-studio/");
+  await connectWithConfiguredAgent(page);
+  await choosePhotos(page, {
+    name: "contextual-color-mode.jpg",
+    mimeType: "image/jpeg",
+    buffer: Buffer.from("synthetic image bytes"),
+  });
+  await page.getByLabel("Color mode").selectOption("driver-black-and-white");
+  await page.getByRole("checkbox", { name: "High speed / bidirectional" }).check();
+  await expect(page.getByRole("button", { name: "Print photos one per page" })).toBeEnabled();
+
+  await page.getByLabel("Media type", { exact: true }).selectOption("glossy");
+  await expect(page.getByRole("alert")).toContainText("Color mode selection cleared");
+  await expect(page.getByRole("alert")).toContainText("High speed / bidirectional selection cleared");
+  await expect(page.getByLabel("Color mode")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Print photos one per page" })).toBeEnabled();
+  await page.getByRole("button", { name: "Print photos one per page" }).click();
+
+  const jobSettings = JSON.parse(
+    requests.find((request) => request.url === "/api/print/jobs")?.body ?? "{}",
+  ).settings;
+  expect(jobSettings.colorModeId).toBeNull();
 });
 
 test("high-speed toggle starts at the driver default and carries its override", async ({ page }) => {

@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from photomaster_print.errors import AgentError
 from photomaster_print.models import (
     ColorOwner,
+    ColorModeCapability,
     CropRect,
     FitMode,
     HighSpeedCapability,
@@ -301,6 +302,48 @@ class PrintApiTests(unittest.TestCase):
         self.assertEqual(job.status_code, 200)
         self.assertTrue(self.application.previews.calls[0][2].high_speed)
         self.assertTrue(self.application.jobs.calls[0][2].high_speed)
+
+    def test_color_mode_is_carried_through_preview_and_job_settings(self):
+        settings = {**SETTINGS.to_dict(), "colorModeId": "driver-monochrome"}
+        self.application.printers.capabilities = replace(
+            CAPABILITIES,
+            color_mode=ColorModeCapability(
+                [
+                    PrintOption("driver-color", "Color", "Color"),
+                    PrintOption("driver-monochrome", "Monochrome", "Black and white"),
+                ],
+                "driver-color",
+            ),
+        )
+
+        preview = self.client.post(
+            f"/api/images/{IMAGE.id}/preview",
+            headers=self.headers,
+            json={"settings": settings, "softProof": False},
+        )
+        job = self.client.post(
+            "/api/print/jobs",
+            headers=self.headers,
+            json={"imageId": IMAGE.id, "settings": settings},
+        )
+
+        self.assertEqual(preview.status_code, 200)
+        self.assertEqual(job.status_code, 200)
+        self.assertEqual(self.application.previews.calls[0][2].color_mode_id, "driver-monochrome")
+        self.assertEqual(self.application.jobs.calls[0][2].color_mode_id, "driver-monochrome")
+
+    def test_preview_rejects_unsupported_color_mode_before_render(self):
+        settings = {**SETTINGS.to_dict(), "colorModeId": "driver-monochrome"}
+
+        response = self.client.post(
+            f"/api/images/{IMAGE.id}/preview",
+            headers=self.headers,
+            json={"settings": settings, "softProof": False},
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"]["code"], "UNSUPPORTED_PRINT_SETTINGS")
+        self.assertEqual(self.application.previews.calls, [])
 
     def test_single_preview_rejects_unsupported_high_speed_before_render(self):
         settings = SETTINGS.to_dict()

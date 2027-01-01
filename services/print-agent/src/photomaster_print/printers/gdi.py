@@ -11,7 +11,11 @@ from PIL import Image
 
 from ..errors import AgentError
 from ..models import PrintSettings
-from .windows import _apply_print_ticket_expansion, _apply_print_ticket_high_speed
+from .windows import (
+    _apply_print_ticket_color_mode,
+    _apply_print_ticket_expansion,
+    _apply_print_ticket_high_speed,
+)
 
 
 _RESOLUTION = re.compile(r"^resolution:(\d+)x(\d+)$")
@@ -43,6 +47,7 @@ class GDIPrintAdapter:
         imagewin_module=None,
         borderless_ticket_applier: Callable[[str, object, str], object] | None = None,
         high_speed_ticket_applier: Callable[[str, object, bool], object] | None = None,
+        color_mode_ticket_applier: Callable[[str, object, str], object] | None = None,
     ) -> None:
         try:
             if win32print_module is None:
@@ -72,6 +77,9 @@ class GDIPrintAdapter:
         )
         self._high_speed_ticket_applier = (
             high_speed_ticket_applier or _apply_print_ticket_high_speed
+        )
+        self._color_mode_ticket_applier = (
+            color_mode_ticket_applier or _apply_print_ticket_color_mode
         )
         self.can_cancel = callable(getattr(self._win32print, "SetAbortProc", None))
         self._lock = threading.Lock()
@@ -340,6 +348,28 @@ class GDIPrintAdapter:
                 raise AgentError(
                     "UNSUPPORTED_PRINT_SETTINGS",
                     "The selected high-speed setting is not supported for this paper and media.",
+                    400,
+                ) from error
+        if settings.color_mode_id is not None:
+            if not isinstance(settings.color_mode_id, str) or not settings.color_mode_id:
+                raise AgentError(
+                    "UNSUPPORTED_PRINT_SETTINGS",
+                    "The selected color mode is invalid.",
+                    400,
+                )
+            try:
+                applied = self._color_mode_ticket_applier(
+                    settings.printer_name,
+                    devmode,
+                    settings.color_mode_id,
+                )
+                if applied is None:
+                    raise ValueError("The driver did not apply the selected color mode.")
+                devmode = applied
+            except Exception as error:
+                raise AgentError(
+                    "UNSUPPORTED_PRINT_SETTINGS",
+                    "The selected color mode is not supported for this paper and media.",
                     400,
                 ) from error
         return devmode

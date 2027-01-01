@@ -12,6 +12,7 @@ from photomaster_print.images import ImageStore
 from photomaster_print.imaging.preview import calculate_n_up_layout
 from photomaster_print.models import (
     ColorOwner,
+    ColorModeCapability,
     CropRect,
     FitMode,
     PaperSizeOption,
@@ -269,6 +270,35 @@ class JobServiceTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "UNSUPPORTED_PRINT_SETTINGS")
         self.assertIsNone(self.service._active_job_id)
         self.assertFalse(self.adapter.resolution_entered.is_set())
+
+    def test_unsupported_color_mode_is_rejected_before_job_is_queued(self):
+        unsupported = replace(SETTINGS, color_mode_id="driver-monochrome")
+
+        with self.assertRaises(AgentError) as raised:
+            self.service.create(self.image_id, unsupported)
+
+        self.assertEqual(raised.exception.code, "UNSUPPORTED_PRINT_SETTINGS")
+        self.assertIsNone(self.service._active_job_id)
+        self.assertFalse(self.adapter.resolution_entered.is_set())
+
+    def test_job_accepts_only_the_driver_reported_color_mode(self):
+        self.printers.capabilities = replace(
+            CAPABILITIES,
+            color_mode=ColorModeCapability(
+                [
+                    PrintOption("driver-color", "Color", "Color"),
+                    PrintOption("driver-monochrome", "Monochrome", "Black and white"),
+                ],
+                "driver-color",
+            ),
+        )
+        selected = replace(SETTINGS, color_mode_id="driver-monochrome")
+
+        self.assertEqual(self.service._validate_settings(selected), "4 x 6 in")
+        with self.assertRaises(AgentError) as raised:
+            self.service._validate_settings(replace(selected, color_mode_id="unsupported"))
+
+        self.assertEqual(raised.exception.code, "UNSUPPORTED_PRINT_SETTINGS")
 
     def test_driver_borderless_claim_is_rejected_before_job_is_queued(self):
         self.printers.capabilities = replace(CAPABILITIES, supports_borderless=True)

@@ -14,6 +14,7 @@ from ..errors import AgentError
 from ..models import (
     BorderlessExpansionOption,
     ColorOwner,
+    ColorModeCapability,
     FitMode,
     HighSpeedCapability,
     PaperSizeOption,
@@ -34,6 +35,7 @@ _PRINT_SCHEMA_KEYWORDS = (
 )
 _PRINT_TICKET_SCOPE_JOB = 2
 _EXPANSION_AMOUNT = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*mm\s*$", re.IGNORECASE)
+_PAGE_OUTPUT_COLOR = (_PRINT_SCHEMA_KEYWORDS, "PageOutputColor")
 
 
 def _query_print_capabilities_xml(
@@ -388,6 +390,84 @@ def _high_speed_capability_data(
     )
 
 
+def _color_mode_capability_data(
+    capabilities_xml: bytes | str | None,
+    default_ticket_xml: bytes | str | None,
+) -> ColorModeCapability | None:
+    if not capabilities_xml:
+        return None
+    try:
+        capabilities_root = ElementTree.fromstring(capabilities_xml)
+    except (ElementTree.ParseError, TypeError, ValueError):
+        return None
+
+    capabilities_namespaces = _xml_namespaces(capabilities_xml)
+    features = [
+        feature
+        for feature in capabilities_root.iter()
+        if _local_name(feature.tag) == "Feature"
+        and _schema_name(feature.attrib.get("name", ""), capabilities_namespaces)
+        == _PAGE_OUTPUT_COLOR
+    ]
+    if len(features) != 1:
+        return None
+
+    modes = []
+    for option in features[0]:
+        if _local_name(option.tag) != "Option":
+            continue
+        option_name = _schema_name(option.attrib.get("name", ""), capabilities_namespaces)
+        if option_name is None or option_name[0] != _PRINT_SCHEMA_KEYWORDS:
+            continue
+        semantic_label = {
+            "color": "Color",
+            "grayscale": "Black and white",
+            "monochrome": "Black and white",
+        }.get(option_name[1].lower())
+        if semantic_label is None:
+            continue
+        modes.append(
+            PrintOption(
+                _encode_ticket_option(_PAGE_OUTPUT_COLOR, option_name),
+                _property_text(option, "DisplayName", capabilities_namespaces)
+                or option_name[1],
+                semantic_label,
+            )
+        )
+    if not modes:
+        return None
+
+    default_mode_id = None
+    if default_ticket_xml:
+        try:
+            default_root = ElementTree.fromstring(default_ticket_xml)
+            default_namespaces = _xml_namespaces(default_ticket_xml)
+            for feature in default_root.iter():
+                if (
+                    _local_name(feature.tag) != "Feature"
+                    or _schema_name(feature.attrib.get("name", ""), default_namespaces)
+                    != _PAGE_OUTPUT_COLOR
+                ):
+                    continue
+                option = next(
+                    (child for child in feature if _local_name(child.tag) == "Option"),
+                    None,
+                )
+                if option is not None:
+                    option_name = _schema_name(
+                        option.attrib.get("name", ""),
+                        default_namespaces,
+                    )
+                    if option_name is not None:
+                        candidate = _encode_ticket_option(_PAGE_OUTPUT_COLOR, option_name)
+                        if any(mode.id == candidate for mode in modes):
+                            default_mode_id = candidate
+                break
+        except (ElementTree.ParseError, TypeError, ValueError):
+            pass
+    return ColorModeCapability(modes, default_mode_id)
+
+
 def _devmode_buffer(devmode):
     import ctypes
     from ctypes import wintypes
@@ -731,7 +811,7 @@ def _apply_devmode_bytes(devmode, raw: bytes):
     return devmode
 
 
-def _delta_ticket(option_id: str) -> bytes:
+def _delta_ticket(option_id: str, *, include_borderless: bool = False) -> bytes:
     selected = _decode_ticket_option(option_id)
     if selected is None:
         raise OSError("The requested borderless expansion value is invalid.")
@@ -754,16 +834,17 @@ def _delta_ticket(option_id: str) -> bytes:
         return f"{prefix}:{local}"
 
     ticket = ElementTree.Element(f"{{{_PRINT_SCHEMA_FRAMEWORK}}}PrintTicket", {"version": "1"})
-    borderless = ElementTree.SubElement(
-        ticket,
-        f"{{{_PRINT_SCHEMA_FRAMEWORK}}}Feature",
-        {"name": "psk:PageBorderless"},
-    )
-    ElementTree.SubElement(
-        borderless,
-        f"{{{_PRINT_SCHEMA_FRAMEWORK}}}Option",
-        {"name": "psk:Borderless"},
-    )
+    if include_borderless:
+        borderless = ElementTree.SubElement(
+            ticket,
+            f"{{{_PRINT_SCHEMA_FRAMEWORK}}}Feature",
+            {"name": "psk:PageBorderless"},
+        )
+        ElementTree.SubElement(
+            borderless,
+            f"{{{_PRINT_SCHEMA_FRAMEWORK}}}Option",
+            {"name": "psk:Borderless"},
+        )
     expansion = ElementTree.SubElement(
         ticket,
         f"{{{_PRINT_SCHEMA_FRAMEWORK}}}Feature",
@@ -816,6 +897,22 @@ def _apply_print_ticket_high_speed(printer_name: str, devmode, enabled: bool):
     return _apply_print_ticket_option(printer_name, devmode, option_id)
 
 
+def _apply_print_ticket_color_mode(printer_name: str, devmode, option_id: str):
+    if not os.name == "nt":
+        raise OSError("Windows PrintTicket APIs are unavailable.")
+    base_ticket = _devmode_to_print_ticket_xml(printer_name, devmode)
+    capabilities = _query_print_capabilities_xml(printer_name, devmode)
+    color_mode = _color_mode_capability_data(capabilities, base_ticket)
+    if (
+        color_mode is None
+        or not any(mode.id == option_id for mode in color_mode.modes)
+        or not any(mode.semantic_label == "Color" for mode in color_mode.modes)
+        or not any(mode.semantic_label == "Black and white" for mode in color_mode.modes)
+    ):
+        raise OSError("The selected color mode is not supported for this paper and media.")
+    return _apply_print_ticket_option(printer_name, devmode, option_id)
+
+
 def _apply_print_ticket_option(
     printer_name: str,
     devmode,
@@ -836,7 +933,13 @@ def _apply_print_ticket_option(
         state = _with_print_ticket_provider(printer_name)
         ctypes, wintypes, ole32, prntvpt, kernel32, _, provider = state
         base_stream = _new_stream(base_ticket, ole32, kernel32, ctypes, wintypes)
-        delta_stream = _new_stream(_delta_ticket(option_id), ole32, kernel32, ctypes, wintypes)
+        delta_stream = _new_stream(
+            _delta_ticket(option_id, include_borderless=require_borderless),
+            ole32,
+            kernel32,
+            ctypes,
+            wintypes,
+        )
         result_stream = _new_stream(None, ole32, kernel32, ctypes, wintypes)
         streams.extend((base_stream, delta_stream, result_stream))
 
@@ -934,6 +1037,7 @@ class WindowsPrinterAdapter(PrinterAdapter):
         print_ticket_query: Callable[[str, object], bytes | str | None] | None = None,
         print_ticket_apply: Callable[[str, object, str], object] | None = None,
         high_speed_ticket_apply: Callable[[str, object, bool], object] | None = None,
+        color_mode_ticket_apply: Callable[[str, object, str], object] | None = None,
     ) -> None:
         try:
             if win32print_module is None:
@@ -962,6 +1066,11 @@ class WindowsPrinterAdapter(PrinterAdapter):
             high_speed_ticket_apply
             if high_speed_ticket_apply is not None
             else _apply_print_ticket_high_speed
+        )
+        self._color_mode_ticket_apply = (
+            color_mode_ticket_apply
+            if color_mode_ticket_apply is not None
+            else _apply_print_ticket_color_mode
         )
         self._settings: dict[str, PrintSettings] = {}
 
@@ -1160,6 +1269,41 @@ class WindowsPrinterAdapter(PrinterAdapter):
                 except Exception:
                     high_speed = None
                     break
+        color_mode = _color_mode_capability_data(borderless_xml, default_ticket_xml)
+        if color_mode is not None:
+            applied_modes = []
+            for mode in color_mode.modes:
+                try:
+                    candidate_record = self._printer_record(printer_name)
+                    source_devmode = candidate_record.get("pDevMode")
+                    if has_context:
+                        candidate_devmode = self._context_devmode(
+                            source_devmode,
+                            paper_size_id,
+                            media_type_id,
+                        )
+                    else:
+                        try:
+                            candidate_devmode = copy.copy(source_devmode)
+                        except TypeError:
+                            candidate_devmode = source_devmode
+                    if candidate_devmode is None:
+                        raise OSError("The selected paper and media cannot be applied.")
+                    applied = self._color_mode_ticket_apply(
+                        printer_name,
+                        candidate_devmode,
+                        mode.id,
+                    )
+                    if applied is not None:
+                        applied_modes.append(mode)
+                except Exception:
+                    continue
+            color_mode = ColorModeCapability(
+                applied_modes,
+                color_mode.default_mode_id
+                if any(mode.id == color_mode.default_mode_id for mode in applied_modes)
+                else None,
+            ) if applied_modes else None
         paper_id = self._devmode_value(context_devmode, "PaperSize")
         media_id = self._devmode_value(context_devmode, "MediaType")
         applied_expansions = []
@@ -1210,6 +1354,7 @@ class WindowsPrinterAdapter(PrinterAdapter):
             default_borderless_expansion_id=default_expansion_id,
             borderless_default=borderless_default,
             high_speed=high_speed,
+            color_mode=color_mode,
         )
 
     def _context_devmode(

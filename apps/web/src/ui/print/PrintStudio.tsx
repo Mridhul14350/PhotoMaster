@@ -20,6 +20,7 @@ import type {
   PrintPreset,
   PrintSettings,
   BorderlessExpansionOption,
+  ColorModeCapability,
   HighSpeedCapability,
   SheetLayout,
   PrinterCapabilities,
@@ -73,6 +74,19 @@ const hasSupportedHighSpeedSelection = (
   capabilities: PrinterCapabilities,
   settings: PrintSettings,
 ) => settings.highSpeed == null || isHighSpeedCapability(capabilities.highSpeed);
+const hasColorAndBlackAndWhite = (capability: ColorModeCapability | null | undefined) =>
+  !!capability &&
+  capability.modes.some((mode) => mode.semanticLabel === "Color") &&
+  capability.modes.some((mode) => mode.semanticLabel === "Black and white");
+const hasSupportedColorModeSelection = (
+  capabilities: PrinterCapabilities,
+  settings: PrintSettings,
+) =>
+  settings.colorModeId == null ||
+  (
+    hasColorAndBlackAndWhite(capabilities.colorMode) &&
+    !!capabilities.colorMode?.modes.some((mode) => mode.id === settings.colorModeId)
+  );
 const sheetPreviewKey = (
   settings: PrintSettings,
   softProof: boolean,
@@ -212,11 +226,24 @@ export function PrintStudio() {
         if (attempt !== attemptId.current) return;
         setCapabilities(availableCapabilities);
         setLoadedCapabilityContext(capabilityContextKey(printerSettings));
-        setSettings(
-          hasSupportedHighSpeedSelection(availableCapabilities, printerSettings)
-            ? printerSettings
-            : { ...printerSettings, highSpeed: null },
+        const highSpeedSupported = hasSupportedHighSpeedSelection(
+          availableCapabilities,
+          printerSettings,
         );
+        const colorModeSupported = hasSupportedColorModeSelection(
+          availableCapabilities,
+          printerSettings,
+        );
+        setSettings({
+          ...printerSettings,
+          ...(!highSpeedSupported ? { highSpeed: null } : {}),
+          ...(!colorModeSupported ? { colorModeId: null } : {}),
+        });
+        if (!colorModeSupported) {
+          setActionError(
+            "Color mode selection cleared because the selected paper and media do not report both Color and Black and white.",
+          );
+        }
       } else {
         setCapabilities(null);
         setLoadedCapabilityContext(null);
@@ -487,11 +514,18 @@ export function PrintStudio() {
       if (request !== capabilityAttemptId.current) return;
       setCapabilities(nextCapabilities);
       setLoadedCapabilityContext(capabilityContextKey(nextSettings));
-      setSettings(
-        hasSupportedHighSpeedSelection(nextCapabilities, nextSettings)
-          ? nextSettings
-          : { ...nextSettings, highSpeed: null },
-      );
+      const highSpeedSupported = hasSupportedHighSpeedSelection(nextCapabilities, nextSettings);
+      const colorModeSupported = hasSupportedColorModeSelection(nextCapabilities, nextSettings);
+      setSettings({
+        ...nextSettings,
+        ...(!highSpeedSupported ? { highSpeed: null } : {}),
+        ...(!colorModeSupported ? { colorModeId: null } : {}),
+      });
+      if (!colorModeSupported) {
+        setActionError(
+          "Color mode selection cleared because the selected paper and media do not report both Color and Black and white.",
+        );
+      }
     } catch (error) {
       if (request !== capabilityAttemptId.current) return;
       setActionError(`Could not load settings for ${printerName}. ${messageOf(error)}`);
@@ -523,13 +557,15 @@ export function PrintStudio() {
       setLoadedCapabilityContext(context);
       const borderlessSupported = hasSupportedBorderlessSelection(nextCapabilities, next);
       const highSpeedSupported = hasSupportedHighSpeedSelection(nextCapabilities, next);
-      if (borderlessSupported && highSpeedSupported) return;
+      const colorModeSupported = hasSupportedColorModeSelection(nextCapabilities, next);
+      if (borderlessSupported && highSpeedSupported && colorModeSupported) return;
 
       setSettings((current) => {
         if (!current || capabilityContextKey(current) !== context) return current;
         const keepBorderless = hasSupportedBorderlessSelection(nextCapabilities, current);
         const keepHighSpeed = hasSupportedHighSpeedSelection(nextCapabilities, current);
-        if (keepBorderless && keepHighSpeed) return current;
+        const keepColorMode = hasSupportedColorModeSelection(nextCapabilities, current);
+        if (keepBorderless && keepHighSpeed && keepColorMode) return current;
         return {
           ...current,
           ...(!keepBorderless ? {
@@ -538,15 +574,22 @@ export function PrintStudio() {
             borderlessExpansionMm: null,
           } : {}),
           ...(!keepHighSpeed ? { highSpeed: null } : {}),
+          ...(!keepColorMode ? { colorModeId: null } : {}),
         };
       });
+      const clearedSelections = [];
       if (next.highSpeed != null && !highSpeedSupported) {
+        clearedSelections.push("High speed / bidirectional");
+      }
+      if (next.borderless && !borderlessSupported) {
+        clearedSelections.push("Borderless");
+      }
+      if (next.colorModeId != null && !colorModeSupported) {
+        clearedSelections.push("Color mode");
+      }
+      if (clearedSelections.length) {
         setActionError(
-          "High speed / bidirectional selection cleared because the new paper and media do not report that setting.",
-        );
-      } else if (next.borderless) {
-        setActionError(
-          "Borderless selection cleared because the new paper and media do not have a matching driver capability.",
+          `${clearedSelections.map((selection) => `${selection} selection cleared`).join("; ")} because the new paper and media do not report matching driver capabilities.`,
         );
       }
     }).catch((error: unknown) => {
@@ -558,7 +601,8 @@ export function PrintStudio() {
           !current.borderless &&
           current.borderlessExpansionId === null &&
           current.borderlessExpansionMm === null &&
-          current.highSpeed == null
+          current.highSpeed == null &&
+          current.colorModeId == null
         ) {
           return current;
         }
@@ -568,6 +612,7 @@ export function PrintStudio() {
           borderlessExpansionId: null,
           borderlessExpansionMm: null,
           highSpeed: null,
+          colorModeId: null,
         };
       });
       setActionError(`Could not refresh printer capabilities. ${messageOf(error)}`);
@@ -611,6 +656,13 @@ export function PrintStudio() {
     capabilitiesMatchSettings && isHighSpeedCapability(capabilities?.highSpeed)
       ? capabilities.highSpeed
       : null;
+  const currentColorMode =
+    capabilitiesMatchSettings && hasColorAndBlackAndWhite(capabilities?.colorMode)
+      ? capabilities.colorMode
+      : null;
+  const blackAndWhiteModeCount = currentColorMode?.modes.filter(
+    (mode) => mode.semanticLabel === "Black and white",
+  ).length ?? 0;
   const borderlessOptions: BorderlessExpansionOption[] = currentBorderlessSupported
     ? (capabilities?.borderlessExpansions ?? []).filter((option) =>
         typeof option.amountMm === "number" &&
@@ -627,6 +679,12 @@ export function PrintStudio() {
   const highSpeedReady =
     settings?.highSpeed == null ||
     (typeof settings.highSpeed === "boolean" && currentHighSpeed !== null);
+  const colorModeReady =
+    settings?.colorModeId == null ||
+    (
+      !!currentColorMode &&
+      currentColorMode.modes.some((mode) => mode.id === settings.colorModeId)
+    );
   const canPrint =
     connection === "connected" &&
     !!api &&
@@ -642,6 +700,7 @@ export function PrintStudio() {
     !!settings.colorOwner &&
     borderlessReady &&
     highSpeedReady &&
+    colorModeReady &&
     !batchBusy &&
     (outputMode === "n-up"
       ? sheetReady && !!sheetSelection
@@ -1432,6 +1491,44 @@ export function PrintStudio() {
             ) : (
               <p className="print-muted-copy">
                 High speed / bidirectional is available only when reported by the selected printer and media.
+              </p>
+            )}
+            {currentColorMode ? (
+              <label className="print-field">
+                <span>Color mode</span>
+                <select
+                  value={settings?.colorModeId ?? ""}
+                  onChange={(event) =>
+                    updateSettings({ colorModeId: event.target.value || null })
+                  }
+                  aria-label="Color mode"
+                  disabled={!capabilitiesMatchSettings}
+                >
+                  <option value="">
+                    {currentColorMode.defaultModeId
+                      ? `Driver default (${currentColorMode.modes.find(
+                          (mode) => mode.id === currentColorMode.defaultModeId,
+                        )?.semanticLabel ?? "reported mode"})`
+                      : "Driver default"}
+                  </option>
+                  {currentColorMode.modes.map((mode) => (
+                    <option key={mode.id} value={mode.id}>
+                      {mode.semanticLabel === "Black and white"
+                        ? blackAndWhiteModeCount > 1
+                          ? `Black and white (${mode.label})`
+                          : "Black and white"
+                        : mode.semanticLabel ?? mode.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : capabilitiesMatchSettings ? (
+              <p className="print-muted-copy">
+                Color mode is unavailable unless the selected printer and media report both Color and Black and white; the driver default remains in effect.
+              </p>
+            ) : (
+              <p className="print-muted-copy">
+                Color mode is available only when both modes are reported by the selected printer and media.
               </p>
             )}
             {currentBorderlessSupported && (

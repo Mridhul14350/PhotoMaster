@@ -119,6 +119,7 @@ class PrintSettings(JsonModel):
     borderless_expansion_id: str | None = None
     borderless_expansion_mm: float | None = None
     high_speed: bool | None = None
+    color_mode_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         result = super().to_dict()
@@ -127,6 +128,8 @@ class PrintSettings(JsonModel):
             result.pop("borderlessExpansionMm")
         if self.high_speed is None:
             result.pop("highSpeed")
+        if self.color_mode_id is None:
+            result.pop("colorModeId")
         return result
 
 
@@ -152,6 +155,18 @@ class HighSpeedCapability(JsonModel):
 
 
 @dataclass
+class ColorModeCapability(JsonModel):
+    modes: list[PrintOption]
+    default_mode_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        result = super().to_dict()
+        if self.default_mode_id is None:
+            result.pop("defaultModeId")
+        return result
+
+
+@dataclass
 class PrinterCapabilities(JsonModel):
     paper_sizes: list[PaperSizeOption]
     media_types: list[PrintOption]
@@ -164,11 +179,14 @@ class PrinterCapabilities(JsonModel):
     default_borderless_expansion_id: str | None = None
     borderless_default: bool = False
     high_speed: HighSpeedCapability | None = None
+    color_mode: ColorModeCapability | None = None
 
     def to_dict(self) -> dict[str, Any]:
         result = super().to_dict()
         if self.high_speed is None:
             result.pop("highSpeed")
+        if self.color_mode is None:
+            result.pop("colorMode")
         if (
             not self.supports_borderless
             or self.borderless_paper_size_id is None

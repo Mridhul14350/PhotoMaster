@@ -84,6 +84,7 @@ class StateStore:
             borderless_expansion_id=payload.get("borderlessExpansionId"),
             borderless_expansion_mm=payload.get("borderlessExpansionMm"),
             high_speed=payload.get("highSpeed"),
+            color_mode_id=payload.get("colorModeId"),
         )
 
     def save_settings(self, printer_name: str, settings: PrintSettings) -> None:

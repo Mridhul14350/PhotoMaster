@@ -27,6 +27,7 @@ from .models import (
 from .printers.base import (
     PrinterService,
     borderless_selection_supported,
+    color_mode_selection_supported,
     high_speed_selection_supported,
 )
 from .printers.gdi import PrintAdapter
@@ -234,6 +235,7 @@ class JobService:
             and any(item.id == settings.quality_id for item in capabilities.quality_levels)
             and borderless_selection_supported(capabilities, settings)
             and high_speed_selection_supported(capabilities, settings)
+            and color_mode_selection_supported(capabilities, settings)
             and settings.color_owner is ColorOwner.DRIVER
             and ColorOwner.DRIVER in capabilities.color_owners
         )
@@ -244,6 +246,13 @@ class JobService:
             ):
                 message = (
                     "High speed / bidirectional printing is not supported for the selected paper and media."
+                )
+            elif (
+                settings.color_mode_id is not None
+                and not color_mode_selection_supported(capabilities, settings)
+            ):
+                message = (
+                    "The selected color mode is not supported for the selected paper and media."
                 )
             elif (
                 settings.borderless

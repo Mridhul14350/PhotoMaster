@@ -27,7 +27,11 @@ from photomaster_print.models import (
     RenderingIntent,
 )
 from photomaster_print.printers.gdi import GDIPrintAdapter
-from photomaster_print.printers.windows import _apply_print_ticket_option, _encode_ticket_option
+from photomaster_print.printers.windows import (
+    _apply_print_ticket_option,
+    _delta_ticket,
+    _encode_ticket_option,
+)
 from photomaster_print.storage import StateStore
 
 
@@ -285,6 +289,60 @@ class GdiComposerIntegrationTests(unittest.TestCase):
         self.assertIs(calls[0][1], configured)
         self.assertEqual(calls[0][0], override.printer_name)
         self.assertTrue(calls[0][2])
+
+    def test_color_mode_is_driver_managed(self):
+        calls = []
+        printer = FakeWin32Print()
+        ui = FakeWin32Ui()
+        gui = FakeWin32Gui()
+        con = SimpleNamespace(
+            LOGPIXELSX=10,
+            LOGPIXELSY=11,
+            PHYSICALOFFSETX=12,
+            PHYSICALOFFSETY=13,
+            DMORIENT_LANDSCAPE=2,
+            DMORIENT_PORTRAIT=1,
+            DM_PAPERSIZE=1,
+            DM_ORIENTATION=2,
+            DM_MEDIATYPE=4,
+            DM_PRINTQUALITY=8,
+            DM_YRESOLUTION=16,
+        )
+        adapter = GDIPrintAdapter(
+            printer,
+            ui,
+            gui,
+            con,
+            FakeImageWin(),
+            color_mode_ticket_applier=lambda name, devmode, option_id: (
+                calls.append((name, devmode, option_id)) or devmode
+            ),
+        )
+        color_option_id = _encode_ticket_option(
+            (
+                "http://schemas.microsoft.com/windows/2003/08/printing/printschemakeywords",
+                "PageOutputColor",
+            ),
+            (
+                "http://schemas.microsoft.com/windows/2003/08/printing/printschemakeywords",
+                "Monochrome",
+            ),
+        )
+        settings = replace(GDI_SETTINGS, color_mode_id=color_option_id)
+
+        configured = adapter._configured_devmode(settings)
+        page = compose_print_page(
+            Image.new("RGB", (20, 40), (220, 80, 40)),
+            settings,
+            (300, 600),
+        )
+
+        self.assertEqual(calls, [("Photo Printer", configured, color_option_id)])
+        self.assertEqual(page.getpixel((page.width // 2, page.height // 2)), (220, 80, 40))
+        self.assertNotIn(
+            b"PageBorderless",
+            _delta_ticket(color_option_id),
+        )
 
     def test_job_validator_accepts_only_the_reported_borderless_media_option(self):
         with tempfile.TemporaryDirectory() as directory:

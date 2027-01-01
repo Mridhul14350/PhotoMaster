@@ -21,7 +21,10 @@ from ..models import (
     SheetLayout,
     RenderingIntent,
 )
-from ..printers.base import high_speed_selection_supported
+from ..printers.base import (
+    color_mode_selection_supported,
+    high_speed_selection_supported,
+)
 
 
 def _error(code: str, message: str, status: int) -> JSONResponse:
@@ -65,12 +68,9 @@ def _parse_settings(value: Any) -> PrintSettings:
     }
     expansion_fields = {"borderlessExpansionId", "borderlessExpansionMm"}
     high_speed_fields = {"highSpeed"}
-    if set(payload) not in (
-        required,
-        required | expansion_fields,
-        required | high_speed_fields,
-        required | expansion_fields | high_speed_fields,
-    ):
+    color_mode_fields = {"colorModeId"}
+    optional = expansion_fields | high_speed_fields | color_mode_fields
+    if not required.issubset(payload) or set(payload) - required - optional:
         raise AgentError("INVALID_PRINT_SETTINGS", message, 400)
 
     text_fields = ("printerName", "paperSizeId", "mediaTypeId", "qualityId")
@@ -93,6 +93,11 @@ def _parse_settings(value: Any) -> PrintSettings:
         raise AgentError("INVALID_PRINT_SETTINGS", message, 400)
     high_speed = payload.get("highSpeed")
     if high_speed is not None and not isinstance(high_speed, bool):
+        raise AgentError("INVALID_PRINT_SETTINGS", message, 400)
+    color_mode_id = payload.get("colorModeId")
+    if color_mode_id is not None and (
+        not isinstance(color_mode_id, str) or not color_mode_id
+    ):
         raise AgentError("INVALID_PRINT_SETTINGS", message, 400)
     expansion_id = payload.get("borderlessExpansionId")
     expansion_mm = payload.get("borderlessExpansionMm")
@@ -134,6 +139,7 @@ def _parse_settings(value: Any) -> PrintSettings:
         expansion_id,
         float(expansion_mm) if expansion_mm is not None else None,
         high_speed,
+        color_mode_id,
     )
 
 
@@ -187,11 +193,11 @@ def _parse_sheet(value: Any) -> SheetLayout:
     return SheetLayout(photo_size_id, photos_per_page)
 
 
-async def _validate_preview_high_speed(
+async def _validate_preview_settings(
     application: AgentApplication,
     settings: PrintSettings,
 ) -> None:
-    if settings.high_speed is None:
+    if settings.high_speed is None and settings.color_mode_id is None:
         return
     capabilities = await run_in_threadpool(
         application.printers.get_capabilities,
@@ -199,10 +205,19 @@ async def _validate_preview_high_speed(
         settings.paper_size_id,
         settings.media_type_id,
     )
-    if not high_speed_selection_supported(capabilities, settings):
+    if (
+        settings.high_speed is not None
+        and not high_speed_selection_supported(capabilities, settings)
+    ):
         raise AgentError(
             "UNSUPPORTED_PRINT_SETTINGS",
             "High speed / bidirectional printing is not supported for the selected paper and media.",
+            400,
+        )
+    if not color_mode_selection_supported(capabilities, settings):
+        raise AgentError(
+            "UNSUPPORTED_PRINT_SETTINGS",
+            "The selected color mode is not supported for the selected paper and media.",
             400,
         )
 
@@ -281,7 +296,7 @@ def create_router(application: AgentApplication) -> APIRouter:
             photos = _parse_photos(payload["photos"])
             settings = _parse_settings(payload["settings"])
             sheet = _parse_sheet(payload["sheet"])
-            await _validate_preview_high_speed(application, settings)
+            await _validate_preview_settings(application, settings)
             result = await run_in_threadpool(
                 application.previews.render_sheet,
                 photos,
@@ -297,7 +312,7 @@ def create_router(application: AgentApplication) -> APIRouter:
             raise AgentError("INVALID_PREVIEW_REQUEST", "The preview request is invalid.", 400)
         settings = _parse_settings(payload["settings"])
         crop = _parse_crop(payload.get("crop"))
-        await _validate_preview_high_speed(application, settings)
+        await _validate_preview_settings(application, settings)
         preview_arguments = (image_id, settings, payload["softProof"])
         result = await run_in_threadpool(
             application.previews.render,

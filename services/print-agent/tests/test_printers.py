@@ -12,6 +12,7 @@ from photomaster_print.errors import AgentError
 from photomaster_print.models import (
     BorderlessExpansionOption,
     ColorOwner,
+    ColorModeCapability,
     FitMode,
     HighSpeedCapability,
     PaperSizeOption,
@@ -190,6 +191,42 @@ class PrinterServiceTests(unittest.TestCase):
         restored = self.store.get_settings("Photo Printer")
 
         self.assertEqual(restored, saved)
+
+    def test_color_mode_override_is_validated_and_persisted(self):
+        color_mode = ColorModeCapability(
+            [
+                PrintOption("driver-color", "Color", "Color"),
+                PrintOption("driver-gray", "Grayscale", "Black and white"),
+            ],
+            "driver-color",
+        )
+        self.adapter.capabilities = replace(CAPABILITIES, color_mode=color_mode)
+        selected = replace(SETTINGS, color_mode_id="driver-gray")
+
+        self.service.save_settings("Photo Printer", selected)
+
+        self.assertEqual(self.adapter.applied, [("Photo Printer", selected)])
+        self.assertEqual(self.store.get_settings("Photo Printer"), selected)
+
+    def test_unsupported_color_mode_is_rejected_before_apply_or_persist(self):
+        unsupported = replace(SETTINGS, color_mode_id="driver-gray")
+
+        with self.assertRaises(AgentError) as raised:
+            self.service.save_settings("Photo Printer", unsupported)
+
+        self.assertEqual(raised.exception.code, "UNSUPPORTED_PRINT_SETTINGS")
+        self.assertEqual(self.adapter.applied, [])
+        self.assertIsNone(self.store.get_settings("Photo Printer"))
+
+    def test_unsupported_saved_color_mode_is_rejected_without_replacing_saved_value(self):
+        saved = replace(SETTINGS, color_mode_id="driver-monochrome")
+        self.store.save_settings("Photo Printer", saved)
+
+        with self.assertRaises(AgentError) as raised:
+            self.service.get_settings("Photo Printer")
+
+        self.assertEqual(raised.exception.code, "UNSUPPORTED_PRINT_SETTINGS")
+        self.assertEqual(self.store.get_settings("Photo Printer"), saved)
 
     def test_rejects_unsupported_high_speed_before_apply_or_persist(self):
         unsupported = replace(SETTINGS)
@@ -616,6 +653,81 @@ class WindowsPrinterAdapterTests(unittest.TestCase):
                 "disabledOptionId": capabilities.high_speed.disabled_option_id,
                 "defaultEnabled": False,
             },
+        )
+
+    def test_reports_and_applies_driver_color_modes_for_selected_paper_and_media(self):
+        capabilities_xml = b"""\
+            <psf:PrintCapabilities
+                xmlns:psf="http://schemas.microsoft.com/windows/2003/08/printing/printschemaframework"
+                xmlns:psk="http://schemas.microsoft.com/windows/2003/08/printing/printschemakeywords">
+              <psf:Feature name="psk:PageOutputColor">
+                <psf:Option name="psk:Color" />
+                <psf:Option name="psk:Grayscale" />
+              </psf:Feature>
+            </psf:PrintCapabilities>
+        """
+        default_ticket_xml = b"""\
+            <psf:PrintTicket
+                xmlns:psf="http://schemas.microsoft.com/windows/2003/08/printing/printschemaframework"
+                xmlns:psk="http://schemas.microsoft.com/windows/2003/08/printing/printschemakeywords">
+              <psf:Feature name="psk:PageOutputColor">
+                <psf:Option name="psk:Color" />
+              </psf:Feature>
+            </psf:PrintTicket>
+        """
+        applied = []
+
+        def apply(printer_name, devmode, option_id):
+            applied.append((printer_name, devmode.PaperSize, devmode.MediaType, option_id))
+            return devmode
+
+        adapter = WindowsPrinterAdapter(
+            self.api,
+            FakeWin32Con,
+            lambda _printer, _devmode: capabilities_xml,
+            color_mode_ticket_apply=apply,
+        )
+        with patch(
+            "photomaster_print.printers.windows._devmode_to_print_ticket_xml",
+            return_value=default_ticket_xml,
+        ):
+            capabilities = adapter.get_capabilities("Photo Printer", "120", "2")
+
+        self.assertEqual(
+            [(mode.semantic_label, mode.label) for mode in capabilities.color_mode.modes],
+            [("Color", "Color"), ("Black and white", "Grayscale")],
+        )
+        self.assertEqual(
+            capabilities.color_mode.default_mode_id,
+            capabilities.color_mode.modes[0].id,
+        )
+        self.assertEqual(len(applied), 2)
+        self.assertTrue(all(call[1:3] == (120, 2) for call in applied))
+        self.assertEqual(self.api.record["pDevMode"].PaperSize, 119)
+        self.assertEqual(self.api.record["pDevMode"].MediaType, 1)
+
+    def test_reports_only_black_and_white_for_a_monochrome_only_driver(self):
+        xml = b"""\
+            <psf:PrintCapabilities
+                xmlns:psf="http://schemas.microsoft.com/windows/2003/08/printing/printschemaframework"
+                xmlns:psk="http://schemas.microsoft.com/windows/2003/08/printing/printschemakeywords">
+              <psf:Feature name="psk:PageOutputColor">
+                <psf:Option name="psk:Monochrome" />
+              </psf:Feature>
+            </psf:PrintCapabilities>
+        """
+        adapter = WindowsPrinterAdapter(
+            self.api,
+            FakeWin32Con,
+            lambda _printer, _devmode: xml,
+            color_mode_ticket_apply=lambda _printer, devmode, _option_id: devmode,
+        )
+
+        capabilities = adapter.get_capabilities("Photo Printer", "119", "1")
+
+        self.assertEqual(
+            [mode.semantic_label for mode in capabilities.color_mode.modes],
+            ["Black and white"],
         )
 
     def test_reads_driver_default_settings_without_inventing_paper_geometry(self):

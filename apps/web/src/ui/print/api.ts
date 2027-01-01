@@ -14,6 +14,7 @@ import type {
   PrintSettings,
   SheetLayout,
   PrinterCapabilities,
+  ColorModeCapability,
   PrinterSummary,
   Profile,
 } from "./types.js";
@@ -169,7 +170,26 @@ function isPrintSettings(value: unknown): value is PrintSettings {
       value.renderingIntent === "saturation" ||
       value.renderingIntent === "absolute_colorimetric"
     ) &&
-    (value.colorOwner === "app" || value.colorOwner === "driver");
+    (value.colorOwner === "app" || value.colorOwner === "driver") &&
+    (
+      value.colorModeId === undefined ||
+      value.colorModeId === null ||
+      (isString(value.colorModeId) && value.colorModeId.length > 0)
+    );
+}
+
+function isColorModeCapability(value: unknown): value is ColorModeCapability {
+  return isRecord(value) &&
+    Array.isArray(value.modes) &&
+    value.modes.every(isPrintOption) &&
+    (
+      value.defaultModeId === undefined ||
+      value.defaultModeId === null ||
+      (
+        isString(value.defaultModeId) &&
+        value.modes.some((mode) => isRecord(mode) && mode.id === value.defaultModeId)
+      )
+    );
 }
 
 function isPreviewResult(value: unknown): value is PreviewResult {
@@ -202,7 +222,12 @@ function isPrinterCapabilities(value: unknown): value is PrinterCapabilities {
     Array.isArray(value.qualityLevels) && value.qualityLevels.every(isPrintOption) &&
     typeof value.supportsBorderless === "boolean" &&
     Array.isArray(value.colorOwners) &&
-    value.colorOwners.every((owner) => owner === "app" || owner === "driver");
+    value.colorOwners.every((owner) => owner === "app" || owner === "driver") &&
+    (
+      value.colorMode === undefined ||
+      value.colorMode === null ||
+      isColorModeCapability(value.colorMode)
+    );
 }
 
 function isProfile(value: unknown): value is Profile {
