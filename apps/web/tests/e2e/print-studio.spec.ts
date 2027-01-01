@@ -28,6 +28,7 @@ type FakeOptions = {
   failedPreviewImageId?: string;
   failedUploads?: string[];
   failedJobs?: number[];
+  unknownJobs?: number[];
   pendingJobs?: boolean;
   borderlessCapabilities?: boolean;
   contextualBorderless?: boolean;
@@ -385,7 +386,9 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
       const id = `synthetic-job-${++jobNumber}`;
       const status = options.pendingJobs
         ? "queued"
-        : options.failedJobs?.includes(jobNumber) ? "failed" : "completed";
+        : options.failedJobs?.includes(jobNumber)
+          ? "failed"
+          : options.unknownJobs?.includes(jobNumber) ? "unknown" : "completed";
       jobs.set(id, {
         status,
         ...(status === "failed" ? { errorMessage: "Synthetic print failure." } : {}),
@@ -1451,6 +1454,41 @@ test("a failed batch item can stop the remaining photos", async ({ page }) => {
   await expect(page.locator(".print-batch-status")).toHaveText(["failed", "ready"]);
   expect(requests.filter((request) => request.url === "/api/print/jobs" && request.method === "POST"))
     .toHaveLength(1);
+});
+
+test("an unknown print result stays indeterminate and is not offered for retry", async ({ page }) => {
+  await fakeLoopback(page, { unknownJobs: [1] });
+  await page.goto("/print-studio/");
+  await connectWithConfiguredAgent(page);
+  await choosePhotos(page, [
+    { name: "uncertain.jpg", mimeType: "image/jpeg", buffer: Buffer.from("synthetic photo") },
+  ]);
+  await expect(page.locator(".print-batch-status")).toHaveText(["ready"]);
+
+  await page.getByRole("button", { name: "Print photos one per page" }).click();
+
+  await expect(page.locator(".print-batch-status")).toHaveText(["unknown"]);
+  await expect(page.getByRole("button", { name: "Retry uncertain.jpg" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Print photos one per page" })).toBeDisabled();
+});
+
+test("an N-up job with an unknown result cannot be retried as a failed sheet", async ({ page }) => {
+  await fakeLoopback(page, { unknownJobs: [1] });
+  await page.goto("/print-studio/");
+  await connectWithConfiguredAgent(page);
+  await choosePhotos(page, [
+    { name: "uncertain.jpg", mimeType: "image/jpeg", buffer: Buffer.from("synthetic photo") },
+  ]);
+  await expect(page.locator(".print-batch-status")).toHaveText(["ready"]);
+  await page.getByLabel("Output layout").selectOption("n-up");
+  await page.getByLabel("Photo size on sheet").selectOption("35x45");
+  await expect(page.getByRole("button", { name: "Print N-up sheet" })).toBeEnabled();
+
+  await page.getByRole("button", { name: "Print N-up sheet" }).click();
+
+  await expect(page.locator(".print-batch-status")).toHaveText(["unknown"]);
+  await expect(page.getByRole("button", { name: "Retry N-up sheet" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Print N-up sheet" })).toBeDisabled();
 });
 
 test("Print Studio remains readable in dark mode at desktop and mobile widths", async ({ page }) => {

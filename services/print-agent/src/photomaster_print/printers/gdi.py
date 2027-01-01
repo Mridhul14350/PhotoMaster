@@ -343,11 +343,10 @@ class GDIPrintAdapter:
             | getattr(flags, "JOB_STATUS_RESTART", 0)
         ):
             return "queued"
-        if status & (
-            getattr(flags, "JOB_STATUS_COMPLETE", 0)
-            | getattr(flags, "JOB_STATUS_PRINTED", 0)
-        ):
+        if status & getattr(flags, "JOB_STATUS_PRINTED", 0):
             return "completed"
+        if status & getattr(flags, "JOB_STATUS_COMPLETE", 0):
+            return None
         return None
 
     def pause_spooler_job(self, printer_name: str, spooler_job_id: int) -> None:

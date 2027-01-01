@@ -42,7 +42,7 @@ type BatchPhoto = {
   crop: CropRect | null;
   cropRatioMode: CropRatioMode;
   customRatio: string;
-  status: "pending" | "uploading" | "ready" | "queued" | "printing" | "completed" | "failed";
+  status: "pending" | "uploading" | "ready" | "queued" | "printing" | "completed" | "failed" | "unknown";
   error: string;
 };
 
@@ -260,7 +260,8 @@ export function PrintStudio() {
       photo.status !== "uploading" &&
       photo.status !== "pending" &&
       photo.status !== "queued" &&
-      photo.status !== "printing"
+      photo.status !== "printing" &&
+      photo.status !== "unknown"
     );
   const currentSheetPreviewKey =
     settings && sheetSelection
@@ -1043,6 +1044,15 @@ export function PrintStudio() {
             latest = await api.getPrintJob(created.id);
             setJob(latest);
           }
+          if (latest.status === "unknown") {
+            const message = latest.statusMessage ??
+              "The print status could not be confirmed. Do not retry until you check the print queue.";
+            setPhotos((current) => current.map((item) =>
+              item.id === id ? { ...item, status: "unknown", error: message } : item
+            ));
+            setBatchPaused(true);
+            break;
+          }
           if (latest.status !== "completed") {
             throw new Error(latest.errorMessage ?? `The print job ${latest.status}.`);
           }
@@ -1088,6 +1098,18 @@ export function PrintStudio() {
         await new Promise((resolve) => window.setTimeout(resolve, 1000));
         latest = await api.getPrintJob(created.id);
         setJob(latest);
+      }
+      if (latest.status === "unknown") {
+        const message = latest.statusMessage ??
+          "The print status could not be confirmed. Do not retry until you check the print queue.";
+        setActionError(`N-up print status is unknown. ${message}`);
+        setPhotos((current) => current.map((photo) => ({
+          ...photo,
+          status: "unknown",
+          error: message,
+        })));
+        setBatchPaused(true);
+        return;
       }
       if (latest.status !== "completed") {
         throw new Error(latest.errorMessage ?? `The print job ${latest.status}.`);
@@ -1445,10 +1467,16 @@ export function PrintStudio() {
               )}
               {batchPaused && outputMode === "n-up" && photos.some((photo) => photo.image) && (
                 <div className="print-batch-choice" role="group" aria-label="After print failure">
-                  <p role="status">The N-up sheet failed. Retry the same ordered sheet or stop.</p>
-                  <button type="button" className="secondary small-button" onClick={() => void runSheet()}>
-                    Retry N-up sheet
-                  </button>
+                  <p role="status">
+                    {photos.some((photo) => photo.status === "unknown")
+                      ? "The N-up print status is unknown. Check the print queue before retrying."
+                      : "The N-up sheet failed. Retry the same ordered sheet or stop."}
+                  </p>
+                  {!photos.some((photo) => photo.status === "unknown") && (
+                    <button type="button" className="secondary small-button" onClick={() => void runSheet()}>
+                      Retry N-up sheet
+                    </button>
+                  )}
                   <button type="button" className="secondary small-button" onClick={() => setBatchPaused(false)}>
                     Stop remaining photos
                   </button>
@@ -1456,7 +1484,11 @@ export function PrintStudio() {
               )}
               {batchPaused && outputMode === "single" && photos.some((photo) => photo.status === "ready") && (
                 <div className="print-batch-choice" role="group" aria-label="After print failure">
-                  <p role="status">A photo failed. Choose what to do with the remaining photos.</p>
+                  <p role="status">
+                    {photos.some((photo) => photo.status === "unknown")
+                      ? "A photo's print status is unknown. Check the print queue before retrying it."
+                      : "A photo failed. Choose what to do with the remaining photos."}
+                  </p>
                   <button
                     type="button"
                     className="secondary small-button"

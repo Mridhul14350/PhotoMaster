@@ -112,5 +112,8 @@ do not perform registry changes or physical printing:
   cancel it; confirm only that job changes in Windows. If the spooler no longer
   reports a mapped job or rejects a control, the queue must show an unknown
   state rather than claiming success.
+- Treat `JOB_STATUS_COMPLETE` as transfer completion, not finished printing.
+  Report a submitted job as completed only when the spooler reports
+  `JOB_STATUS_PRINTED`; otherwise keep its state unknown.
 - Run `uninstall-protocol` and verify only this package's per-user registration
   was removed.

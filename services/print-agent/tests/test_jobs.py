@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
+import photomaster_print.imaging.preview as preview_module
 from photomaster_print.errors import AgentError
 from photomaster_print.images import ImageStore
 from photomaster_print.imaging.preview import calculate_n_up_layout, compose_print_page
@@ -290,6 +291,28 @@ class JobServiceTests(unittest.TestCase):
         with self.assertRaises(AgentError):
             self.service.cancel(job.id)
 
+    def test_get_reconciles_spooler_status_for_an_unknown_job(self):
+        from datetime import datetime
+
+        job = PrintJob(
+            "reconciled-job",
+            PrintJobStatus.UNKNOWN,
+            100,
+            False,
+            printer_name=SETTINGS.printer_name,
+            image_summary="photo.png",
+            created_at=datetime.now().astimezone().isoformat(),
+            submitted_at=datetime.now().astimezone().isoformat(),
+            spooler_job_id=75,
+        )
+        self.store.save_queue_job(job)
+        self.adapter.get_spooler_job_status = lambda _printer, _job_id: "completed"
+
+        refreshed = self.service.get(job.id)
+
+        self.assertEqual(refreshed.status, PrintJobStatus.COMPLETED)
+        self.assertEqual(self.store.get_queue_job(job.id).status, PrintJobStatus.COMPLETED)
+
     def test_submitted_job_without_spooler_id_is_never_marked_completed(self):
         def submit_pages(pages, settings, progress, cancelled, job_started):
             job_started(None)
@@ -384,6 +407,34 @@ class JobServiceTests(unittest.TestCase):
         self.assertEqual(completed.status, PrintJobStatus.COMPLETED)
         self.assertEqual(self.adapter.submitted[0][1].width_mm, SETTINGS.width_mm)
         self.assertEqual(self.adapter.submitted[0][1].height_mm, SETTINGS.height_mm)
+
+    def test_n_up_job_downsizes_sources_before_retaining_the_batch(self):
+        large_path = Path(self.temp_dir.name) / "large-n-up.png"
+        Image.new("RGB", (4000, 3000), "blue").save(large_path)
+        large_image_id = self.images.open_image(large_path).id
+        original_compose = preview_module.compose_n_up_pages
+        captured_sizes = []
+
+        def capture_sources(sources, *args, **kwargs):
+            captured_sizes.extend(source.size for source in sources)
+            return original_compose(sources, *args, **kwargs)
+
+        with patch(
+            "photomaster_print.jobs.preview.compose_n_up_pages",
+            side_effect=capture_sources,
+        ):
+            queued = self.service.create(
+                large_image_id,
+                SETTINGS,
+                photos=[PrintPhoto(large_image_id)],
+                sheet=SheetLayout("35x45", 1),
+            )
+            completed = self.wait_for_status(queued.id, PrintJobStatus.COMPLETED)
+
+        self.assertEqual(completed.status, PrintJobStatus.COMPLETED)
+        self.assertTrue(captured_sizes)
+        self.assertLessEqual(captured_sizes[0][0], round(35 / 25.4 * self.adapter.resolution[0]))
+        self.assertLessEqual(captured_sizes[0][1], round(45 / 25.4 * self.adapter.resolution[1]))
 
     def test_auto_orientation_is_resolved_before_driver_submission(self):
         landscape_path = Path(self.temp_dir.name) / "landscape.png"

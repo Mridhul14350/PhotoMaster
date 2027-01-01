@@ -312,7 +312,8 @@ function isPrintLogEntry(value: unknown): value is PrintLogEntry {
       value.jobStatus === "printing" ||
       value.jobStatus === "completed" ||
       value.jobStatus === "failed" ||
-      value.jobStatus === "cancelled"
+      value.jobStatus === "cancelled" ||
+      value.jobStatus === "unknown"
     );
 }
 

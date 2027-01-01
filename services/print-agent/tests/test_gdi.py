@@ -270,6 +270,18 @@ class GdiComposerIntegrationTests(unittest.TestCase):
 
         self.assertIsNone(adapter.get_spooler_job_status(SETTINGS.printer_name, 52))
 
+    def test_spooler_complete_flag_does_not_confirm_printed_output(self):
+        adapter, printer, _ui, _gui, _imagewin, _con = _gdi_adapter()
+        printer.JOB_STATUS_COMPLETE = 128
+        printer.JOB_STATUS_PRINTED = 256
+        status = {"value": printer.JOB_STATUS_COMPLETE}
+        printer.GetJob = lambda _handle, _job_id, _level: {"Status": status["value"]}
+
+        self.assertIsNone(adapter.get_spooler_job_status(SETTINGS.printer_name, 52))
+
+        status["value"] = printer.JOB_STATUS_PRINTED
+        self.assertEqual(adapter.get_spooler_job_status(SETTINGS.printer_name, 52), "completed")
+
     def test_submission_without_a_spooler_id_is_reported_as_unconfirmed(self):
         adapter, _printer, ui, _gui, _imagewin, _con = _gdi_adapter()
         adapter.get_resolution(GDI_SETTINGS)

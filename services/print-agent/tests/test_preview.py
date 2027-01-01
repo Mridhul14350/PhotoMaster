@@ -22,7 +22,9 @@ from photomaster_print.models import (
     OrientationMode,
     PageMargins,
     PrintSettings,
+    PrintPhoto,
     RenderingIntent,
+    SheetLayout,
 )
 
 
@@ -298,6 +300,30 @@ class PreviewRendererTests(unittest.TestCase):
             self.assertEqual(preview.getpixel((0, 0)), (0, 0, 255))
         self.assertEqual(result.ppi, 50.8)
         self.assertEqual(self.source.read_bytes(), self.source_bytes)
+
+    def test_n_up_preview_downsizes_sources_to_the_print_cell_without_losing_source_ppi(self):
+        large_source = self.root / "large-source.png"
+        Image.new("RGB", (4000, 3000), "blue").save(large_source)
+        image_id = self.store.open_image(large_source).id
+        original_compose = preview_module.compose_n_up_pages
+        captured_sizes = []
+
+        def capture_sources(sources, *args, **kwargs):
+            captured_sizes.extend(source.size for source in sources)
+            return original_compose(sources, *args, **kwargs)
+
+        with patch.object(preview_module, "compose_n_up_pages", side_effect=capture_sources):
+            result = self.renderer.render_sheet(
+                [PrintPhoto(image_id, None)],
+                _settings(),
+                False,
+                SheetLayout("35x45", 1),
+            )
+
+        self.assertTrue(captured_sizes)
+        self.assertLessEqual(captured_sizes[0][0], round(35 / 25.4 * 300))
+        self.assertLessEqual(captured_sizes[0][1], round(45 / 25.4 * 300))
+        self.assertGreater(result.ppi, 1000)
 
     def test_preview_surfaces_hard_margins_and_warns_when_they_are_unknown_or_exceeded(self):
         settings = _settings()

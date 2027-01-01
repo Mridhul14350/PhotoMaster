@@ -222,6 +222,30 @@ class JobService:
             job = self._store.get_queue_job(job_id)
         if job is None:
             raise AgentError("JOB_NOT_FOUND", "Print job was not found.", 404)
+        job = replace(job)
+        if job.spooler_job_id is not None and job.status not in (
+            PrintJobStatus.COMPLETED,
+            PrintJobStatus.FAILED,
+            PrintJobStatus.CANCELLED,
+        ):
+            status = self._spooler_status(job)
+            if status is None:
+                job.status = PrintJobStatus.UNKNOWN
+                job.status_message = "The Windows Print Spooler did not confirm this job's current state."
+                job.can_cancel = False
+                job.can_pause = False
+                job.can_resume = False
+            else:
+                self._apply_spooler_status(job, status)
+            self._persist_queue_job(job)
+            with self._lock:
+                current = self._jobs.get(job_id)
+                if current is not None:
+                    current.status = job.status
+                    current.status_message = job.status_message
+                    current.can_cancel = job.can_cancel
+                    current.can_pause = job.can_pause
+                    current.can_resume = job.can_resume
         return replace(job)
 
     def cancel(self, job_id: str) -> PrintJob:
@@ -641,14 +665,27 @@ class JobService:
                         )
                         preview.validate_n_up_render_bounds(layout, dpi)
                         sources = []
+                        source_sizes = []
                         try:
                             for image_path, photo in zip(image_paths, photos):
                                 with Image.open(image_path) as image:
-                                    source = ImageOps.exif_transpose(image).copy()
-                                if photo.crop is not None:
-                                    source = source.crop(preview.validate_crop(photo.crop, source.size))
+                                    source, source_size = preview.prepare_n_up_source(
+                                        image,
+                                        photo.crop,
+                                        photo.crop_aspect_ratio,
+                                        sheet.photo_size_id,
+                                        dpi,
+                                    )
                                 sources.append(source)
-                            pages = preview.compose_n_up_pages(sources, settings, dpi, layout, sheet)
+                                source_sizes.append(source_size)
+                            pages = preview.compose_n_up_pages(
+                                sources,
+                                settings,
+                                dpi,
+                                layout,
+                                sheet,
+                                source_sizes,
+                            )
                         finally:
                             for source in sources:
                                 source.close()

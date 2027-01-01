@@ -222,6 +222,20 @@ test("reports API and local-network failures as recoverable errors", async () =>
   );
 });
 
+test("accepts unknown spooler states in saved print history", async () => {
+  const entry = {
+    timestamp: "2030-01-01T00:00:00.000Z",
+    imageFileName: "portrait.jpg",
+    printerName: "Photo Printer",
+    paperName: "4 × 6",
+    profileName: null,
+    jobStatus: "unknown",
+  };
+  const api = createPrintApi(connection, async () => jsonResponse([entry]));
+
+  assert.deepEqual(await api.listPrintLogs(), [entry]);
+});
+
 test("preserves unsupported-capability and driver-fallback warnings", async () => {
   const body = {
     error: {

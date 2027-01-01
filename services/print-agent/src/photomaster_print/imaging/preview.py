@@ -445,25 +445,29 @@ class PreviewRenderer:
                 rendered_pages.append(page)
             else:
                 sources = []
+                source_sizes = []
                 for photo in photos:
                     path = self._image_store.get_local_path(photo.image_id)
                     with Image.open(path) as image:
-                        source = ImageOps.exif_transpose(image).copy()
-                    effective_crop = (
-                        fit_crop_to_aspect_ratio(
+                        source, source_size = prepare_n_up_source(
+                            image,
                             photo.crop,
-                            source.size,
                             photo.crop_aspect_ratio,
+                            sheet.photo_size_id,
+                            dpi,
                         )
-                        if photo.crop_aspect_ratio is not None
-                        else photo.crop
-                    )
-                    if effective_crop is not None:
-                        source = source.crop(validate_crop(effective_crop, source.size))
                     sources.append(source)
+                    source_sizes.append(source_size)
                 rendered_pages = [
                     _apply_borderless_preview_expansion(page, settings, dpi)
-                    for page in compose_n_up_pages(sources, effective_settings, dpi, layout, sheet)
+                    for page in compose_n_up_pages(
+                        sources,
+                        effective_settings,
+                        dpi,
+                        layout,
+                        sheet,
+                        source_sizes,
+                    )
                 ]
         except AgentError:
             raise
@@ -619,12 +623,38 @@ def get_photo_size(photo_size_id: str) -> tuple[float, float]:
         raise AgentError("INVALID_PHOTO_SIZE", "Choose one of the available photo sizes.", 400) from None
 
 
+def prepare_n_up_source(
+    image: Image.Image,
+    crop: CropRect | None,
+    crop_aspect_ratio: float | None,
+    photo_size_id: str,
+    dpi: tuple[int, int],
+) -> tuple[Image.Image, tuple[int, int]]:
+    source = ImageOps.exif_transpose(image)
+    effective_crop = (
+        fit_crop_to_aspect_ratio(crop, source.size, crop_aspect_ratio)
+        if crop_aspect_ratio is not None
+        else crop
+    )
+    if effective_crop is not None:
+        source = source.crop(validate_crop(effective_crop, source.size))
+    source_size = source.size
+    photo_width, photo_height = get_photo_size(photo_size_id)
+    target_size = (
+        max(1, round(photo_width / _MM_PER_INCH * dpi[0])),
+        max(1, round(photo_height / _MM_PER_INCH * dpi[1])),
+    )
+    source.thumbnail(target_size, Image.Resampling.LANCZOS)
+    return source, source_size
+
+
 def compose_n_up_pages(
     sources: list[Image.Image],
     settings: PrintSettings,
     dpi: tuple[int, int],
     layout: dict,
     sheet: SheetLayout,
+    source_sizes: list[tuple[int, int]] | None = None,
 ) -> list[Image.Image]:
     page_width, page_height = validate_n_up_render_bounds(layout, dpi)
     photo_width, photo_height = get_photo_size(sheet.photo_size_id)
@@ -632,10 +662,10 @@ def compose_n_up_pages(
     height_px = max(1, round(photo_height / _MM_PER_INCH * dpi[1]))
     ppi = min(
         min(
-            source.width / (photo_width / _MM_PER_INCH),
-            source.height / (photo_height / _MM_PER_INCH),
+            source_size[0] / (photo_width / _MM_PER_INCH),
+            source_size[1] / (photo_height / _MM_PER_INCH),
         )
-        for source in sources
+        for source_size in (source_sizes or [source.size for source in sources])
     )
     pages = [
         Image.new("RGB", (page_width, page_height), "white")
