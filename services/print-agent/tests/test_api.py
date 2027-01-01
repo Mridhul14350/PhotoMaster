@@ -103,6 +103,7 @@ class FakePrinters:
     def __init__(self):
         self.calls = []
         self.saved = []
+        self.capability_contexts = []
         self.list_error = False
 
     def list_printers(self):
@@ -111,8 +112,9 @@ class FakePrinters:
         self.calls.append(("list_printers",))
         return [PrinterSummary(SETTINGS.printer_name, True)]
 
-    def get_capabilities(self, printer_name):
+    def get_capabilities(self, printer_name, paper_size_id=None, media_type_id=None):
         self.calls.append(("get_capabilities", printer_name))
+        self.capability_contexts.append((paper_size_id, media_type_id))
         return CAPABILITIES
 
     def get_settings(self, printer_name):
@@ -356,6 +358,32 @@ class PrintApiTests(unittest.TestCase):
         self.assertEqual(updated.content, b"")
         self.assertIn(("get_capabilities", SETTINGS.printer_name), self.application.printers.calls)
         self.assertIn(("save_settings", SETTINGS.printer_name), self.application.printers.calls)
+
+    def test_capabilities_route_passes_selected_paper_and_media_context(self):
+        encoded_name = quote(SETTINGS.printer_name, safe="")
+
+        response = self.client.get(
+            f"/api/printers/{encoded_name}/capabilities?paperSizeId=4x6&mediaTypeId=photo",
+            headers=self.headers,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            self.application.printers.capability_contexts[-1],
+            ("4x6", "photo"),
+        )
+
+    def test_capabilities_route_rejects_partial_context_without_calling_service(self):
+        before = list(self.application.service_calls())
+
+        response = self.client.get(
+            "/api/printers/Photo%20Lab%20%2F%20Office/capabilities?paperSizeId=4x6",
+            headers=self.headers,
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"]["code"], "INVALID_CAPABILITY_CONTEXT")
+        self.assertEqual(before, self.application.service_calls())
 
     def test_printer_settings_route_parses_reported_borderless_expansion(self):
         settings = {

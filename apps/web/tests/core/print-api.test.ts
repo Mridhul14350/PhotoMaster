@@ -110,7 +110,7 @@ test("adds bearer authorization to protected requests", async () => {
   assert.deepEqual(await api.getImageMetadata("image/1"), metadata);
   await api.renderPreview("image-1", settings, true);
   await api.listPrinters();
-  await api.getPrinterCapabilities("Photo Printer");
+  await api.getPrinterCapabilities("Photo Printer", "4x6", "matte");
   await api.getPrinterSettings("Photo Printer");
   await api.savePrinterSettings("Photo Printer", settings);
   await api.listProfiles();
@@ -129,7 +129,7 @@ test("adds bearer authorization to protected requests", async () => {
       `${connection.apiBaseUrl}/api/images/image%2F1`,
       `${connection.apiBaseUrl}/api/images/image-1/preview`,
       `${connection.apiBaseUrl}/api/printers`,
-      `${connection.apiBaseUrl}/api/printers/Photo%20Printer/capabilities`,
+      `${connection.apiBaseUrl}/api/printers/Photo%20Printer/capabilities?paperSizeId=4x6&mediaTypeId=matte`,
       `${connection.apiBaseUrl}/api/printers/Photo%20Printer/settings`,
       `${connection.apiBaseUrl}/api/printers/Photo%20Printer/settings`,
       `${connection.apiBaseUrl}/api/profiles`,
@@ -211,13 +211,16 @@ test("preserves unsupported-capability and driver-fallback warnings", async () =
     },
   };
   const api = createPrintApi(connection, async () => jsonResponse(body, 422));
-  await assert.rejects(api.getPrinterCapabilities("Photo Printer"), (error: unknown) => {
+  await assert.rejects(
+    api.getPrinterCapabilities("Photo Printer", "4x6", "glossy"),
+    (error: unknown) => {
     assert.ok(error instanceof PrintApiError);
     assert.deepEqual(error.responseBody, body);
     assert.deepEqual(error.warnings, ["Driver defaults are being used."]);
     assert.equal(error.status, 422);
     return true;
-  });
+    },
+  );
 });
 
 test("validates the loopback URL and token before making API requests", () => {

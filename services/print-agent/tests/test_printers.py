@@ -54,13 +54,29 @@ class FakePrinterAdapter(PrinterAdapter):
     def __init__(self):
         self.applied = []
         self.capabilities = CAPABILITIES
+        self.capability_contexts = []
 
     def list_printers(self):
         return [PrinterSummary("Photo Printer", True)]
 
-    def get_capabilities(self, printer_name):
+    def get_capabilities(self, printer_name, paper_size_id=None, media_type_id=None):
         if printer_name != "Photo Printer":
             raise AgentError("PRINTER_NOT_FOUND", "Printer was not found.", 404)
+        self.capability_contexts.append((printer_name, paper_size_id, media_type_id))
+        if (
+            paper_size_id == "photo-4x6"
+            and media_type_id == "special-media"
+        ):
+            return replace(
+                self.capabilities,
+                media_types=[*self.capabilities.media_types, PrintOption(media_type_id, "Selected media")],
+                supports_borderless=True,
+                borderless_paper_size_id=paper_size_id,
+                borderless_media_type_id=media_type_id,
+                borderless_expansions=[
+                    BorderlessExpansionOption("driver-expansion", "Middle", 1.0)
+                ],
+            )
         return self.capabilities
 
     def get_settings(self, printer_name):
@@ -95,6 +111,38 @@ class PrinterServiceTests(unittest.TestCase):
 
         self.assertEqual(raised.exception.code, "PRINTER_NOT_FOUND")
         self.assertEqual(raised.exception.status, 404)
+
+    def test_get_capabilities_uses_selected_paper_and_media_context(self):
+        capabilities = self.service.get_capabilities(
+            "Photo Printer",
+            paper_size_id="photo-4x6",
+            media_type_id="special-media",
+        )
+
+        self.assertTrue(capabilities.supports_borderless)
+        self.assertEqual(capabilities.borderless_paper_size_id, "photo-4x6")
+        self.assertEqual(capabilities.borderless_media_type_id, "special-media")
+        self.assertEqual(
+            self.adapter.capability_contexts[-1],
+            ("Photo Printer", "photo-4x6", "special-media"),
+        )
+
+    def test_save_settings_validates_borderless_in_selected_paper_media_context(self):
+        settings = replace(
+            SETTINGS,
+            media_type_id="special-media",
+            borderless=True,
+            borderless_expansion_id="driver-expansion",
+            borderless_expansion_mm=1.0,
+        )
+
+        self.service.save_settings("Photo Printer", settings)
+
+        self.assertEqual(
+            self.adapter.capability_contexts[-1],
+            ("Photo Printer", "photo-4x6", "special-media"),
+        )
+        self.assertEqual(self.store.get_settings("Photo Printer"), settings)
 
     def test_rejects_unsupported_settings_before_apply_or_persist(self):
         invalid_settings = [
@@ -204,9 +252,16 @@ class WindowsPrinterEnvironmentTests(unittest.TestCase):
         self.assertIsNotNone(adapter)
 
 
+class UncopyableDevMode(SimpleNamespace):
+    def __copy__(self):
+        raise TypeError("DEVMODE cannot be copied")
+
+
 class FakeWin32Con:
     DC_PAPERS = 2
     DC_PAPERSIZE = 3
+    DM_PAPERSIZE = 2
+    DM_MEDIATYPE = 0x02000000
     DC_ENUMRESOLUTIONS = 13
     DC_QUALITY = 8
     DC_PAPERNAMES = 16
@@ -230,6 +285,7 @@ class FakeWin32Print:
                 MediaType=1,
                 PrintQuality=300,
                 YResolution=300,
+                Fields=0,
             ),
         }
 
@@ -294,7 +350,7 @@ class WindowsPrinterAdapterTests(unittest.TestCase):
         adapter = WindowsPrinterAdapter(
             self.api,
             FakeWin32Con,
-            lambda printer_name: query_calls.append(printer_name) or xml,
+            lambda printer_name, _devmode: query_calls.append(printer_name) or xml,
         )
 
         self.assertFalse(adapter.get_capabilities("Photo Printer").supports_borderless)
@@ -329,7 +385,7 @@ class WindowsPrinterAdapterTests(unittest.TestCase):
         adapter = WindowsPrinterAdapter(
             self.api,
             FakeWin32Con,
-            lambda _: xml,
+            lambda _, _devmode: xml,
             lambda _printer, devmode, _option_id: devmode,
         )
 
@@ -341,6 +397,77 @@ class WindowsPrinterAdapterTests(unittest.TestCase):
         self.assertEqual(
             [(option.label, option.amount_mm) for option in capabilities.borderless_expansions],
             [("Minimum", 0.5), ("Middle", 1.0), ("Maximum", 1.5)],
+        )
+
+    def test_reports_expansion_for_requested_paper_and_media_context(self):
+        self.api.paper_sizes[1] = (1270, 1778)
+        no_borderless_xml = b"""\
+            <psf:PrintCapabilities
+                xmlns:psf="http://schemas.microsoft.com/windows/2003/08/printing/printschemaframework"
+                xmlns:psk="http://schemas.microsoft.com/windows/2003/08/printing/printschemakeywords">
+              <psf:Feature name="psk:PageBorderless"><psf:Option name="psk:None" /></psf:Feature>
+            </psf:PrintCapabilities>
+        """
+        borderless_xml = b"""\
+            <psf:PrintCapabilities
+                xmlns:psf="http://schemas.microsoft.com/windows/2003/08/printing/printschemaframework"
+                xmlns:psk="http://schemas.microsoft.com/windows/2003/08/printing/printschemakeywords"
+                xmlns:vendor="urn:printer-vendor">
+              <psf:Feature name="psk:PageBorderless"><psf:Option name="psk:Borderless" /></psf:Feature>
+              <psf:Feature name="vendor:BorderlessExpansion">
+                <psf:Option name="vendor:Middle">
+                  <psf:Property name="psk:DisplayName"><psf:Value>Middle</psf:Value></psf:Property>
+                  <psf:ScoredProperty name="vendor:PhysicalAmount"><psf:Value>1 mm</psf:Value></psf:ScoredProperty>
+                </psf:Option>
+              </psf:Feature>
+            </psf:PrintCapabilities>
+        """
+        query_contexts = []
+        applied_contexts = []
+        selected_fields = []
+
+        def query(_printer_name, devmode):
+            context = (devmode.PaperSize, devmode.MediaType)
+            query_contexts.append(context)
+            if context == (120, 2):
+                selected_fields.append(devmode.Fields)
+            return borderless_xml if context == (120, 2) else no_borderless_xml
+
+        def apply(_printer_name, devmode, _option_id):
+            applied_contexts.append((devmode.PaperSize, devmode.MediaType))
+            return devmode
+
+        adapter = WindowsPrinterAdapter(
+            self.api,
+            FakeWin32Con,
+            query,
+            apply,
+        )
+
+        default_capabilities = adapter.get_capabilities("Photo Printer")
+        selected_capabilities = adapter.get_capabilities("Photo Printer", "120", "2")
+
+        self.assertFalse(default_capabilities.supports_borderless)
+        self.assertTrue(selected_capabilities.supports_borderless)
+        self.assertEqual(selected_capabilities.borderless_paper_size_id, "120")
+        self.assertEqual(selected_capabilities.borderless_media_type_id, "2")
+        self.assertIn((120, 2), query_contexts)
+        self.assertEqual(applied_contexts, [(120, 2)])
+        self.assertEqual(selected_fields, [FakeWin32Con.DM_PAPERSIZE | FakeWin32Con.DM_MEDIATYPE])
+        self.assertEqual(self.api.record["pDevMode"].PaperSize, 119)
+        self.assertEqual(self.api.record["pDevMode"].MediaType, 1)
+
+    def test_context_devmode_supports_driver_modes_that_cannot_be_copied(self):
+        adapter = WindowsPrinterAdapter(self.api, FakeWin32Con)
+        mode = UncopyableDevMode(PaperSize=119, MediaType=1, Fields=0)
+
+        selected = adapter._context_devmode(mode, "120", "2")
+
+        self.assertIs(selected, mode)
+        self.assertEqual((selected.PaperSize, selected.MediaType), (120, 2))
+        self.assertEqual(
+            selected.Fields,
+            FakeWin32Con.DM_PAPERSIZE | FakeWin32Con.DM_MEDIATYPE,
         )
 
     def test_devmode_conversion_uses_job_scope_for_multi_page_gdi_jobs(self):
@@ -388,12 +515,12 @@ class WindowsPrinterAdapterTests(unittest.TestCase):
               </psf:Feature>
             </psf:PrintCapabilities>
         """
-        adapter = WindowsPrinterAdapter(self.api, FakeWin32Con, lambda _: xml)
+        adapter = WindowsPrinterAdapter(self.api, FakeWin32Con, lambda _, _devmode: xml)
 
         self.assertFalse(adapter.get_capabilities("Photo Printer").supports_borderless)
 
     def test_keeps_borderless_false_when_print_ticket_capabilities_are_unavailable(self):
-        adapter = WindowsPrinterAdapter(self.api, FakeWin32Con, lambda _: None)
+        adapter = WindowsPrinterAdapter(self.api, FakeWin32Con, lambda _, _devmode: None)
 
         self.assertFalse(adapter.get_capabilities("Photo Printer").supports_borderless)
 

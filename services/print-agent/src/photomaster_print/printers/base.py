@@ -46,7 +46,12 @@ class PrinterAdapter(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def get_capabilities(self, printer_name: str) -> PrinterCapabilities:
+    def get_capabilities(
+        self,
+        printer_name: str,
+        paper_size_id: str | None = None,
+        media_type_id: str | None = None,
+    ) -> PrinterCapabilities:
         raise NotImplementedError
 
     @abstractmethod
@@ -66,15 +71,25 @@ class PrinterService:
     def list_printers(self) -> list[PrinterSummary]:
         return self.adapter.list_printers()
 
-    def get_capabilities(self, printer_name: str) -> PrinterCapabilities:
+    def get_capabilities(
+        self,
+        printer_name: str,
+        paper_size_id: str | None = None,
+        media_type_id: str | None = None,
+    ) -> PrinterCapabilities:
         self._require_printer(printer_name)
-        return self._agent_capabilities(printer_name)
+        self._validate_capability_context(paper_size_id, media_type_id)
+        return self._agent_capabilities(printer_name, paper_size_id, media_type_id)
 
     def get_settings(self, printer_name: str | None = None) -> PrintSettings:
         selected_name = self._resolve_printer_name(printer_name)
         saved = self.store.get_settings(selected_name)
-        capabilities = self._agent_capabilities(selected_name)
         if saved is not None:
+            capabilities = self._agent_capabilities(
+                selected_name,
+                saved.paper_size_id,
+                saved.media_type_id,
+            )
             if not borderless_selection_supported(capabilities, saved):
                 return replace(
                     saved,
@@ -91,6 +106,11 @@ class PrinterService:
                 "Driver-managed settings are unavailable for this printer.",
                 503,
             )
+        capabilities = self._agent_capabilities(
+            selected_name,
+            settings.paper_size_id,
+            settings.media_type_id,
+        )
         if not borderless_selection_supported(capabilities, settings):
             return replace(
                 settings,
@@ -109,7 +129,11 @@ class PrinterService:
                 400,
             )
 
-        capabilities = self._agent_capabilities(printer_name)
+        capabilities = self._agent_capabilities(
+            printer_name,
+            settings.paper_size_id,
+            settings.media_type_id,
+        )
         paper = next(
             (option for option in capabilities.paper_sizes if option.id == settings.paper_size_id),
             None,
@@ -154,8 +178,17 @@ class PrinterService:
         self.adapter.apply_settings(printer_name, settings)
         self.store.save_settings(printer_name, settings)
 
-    def _agent_capabilities(self, printer_name: str) -> PrinterCapabilities:
-        capabilities = self.adapter.get_capabilities(printer_name)
+    def _agent_capabilities(
+        self,
+        printer_name: str,
+        paper_size_id: str | None = None,
+        media_type_id: str | None = None,
+    ) -> PrinterCapabilities:
+        capabilities = self.adapter.get_capabilities(
+            printer_name,
+            paper_size_id,
+            media_type_id,
+        )
         supported_options = [
             option
             for option in capabilities.borderless_expansions
@@ -193,6 +226,25 @@ class PrinterService:
                 capabilities.borderless_default if profile_supported else False
             ),
         )
+
+    @staticmethod
+    def _validate_capability_context(
+        paper_size_id: str | None,
+        media_type_id: str | None,
+    ) -> None:
+        if paper_size_id is None and media_type_id is None:
+            return
+        if (
+            not isinstance(paper_size_id, str)
+            or not paper_size_id
+            or not isinstance(media_type_id, str)
+            or not media_type_id
+        ):
+            raise AgentError(
+                "INVALID_CAPABILITY_CONTEXT",
+                "A paper size and media type must both be selected.",
+                400,
+            )
 
     def _require_printer(self, printer_name: str) -> None:
         if not any(printer.name == printer_name for printer in self.adapter.list_printers()):

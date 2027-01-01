@@ -194,7 +194,11 @@ class JobService:
 
     def _validate_settings(self, settings: PrintSettings) -> str:
         try:
-            capabilities = self._printer_service.get_capabilities(settings.printer_name)
+            capabilities = self._printer_service.get_capabilities(
+                settings.printer_name,
+                settings.paper_size_id,
+                settings.media_type_id,
+            )
             width = float(settings.width_mm)
             height = float(settings.height_mm)
             FitMode(settings.fit_mode)

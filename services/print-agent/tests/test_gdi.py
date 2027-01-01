@@ -74,7 +74,7 @@ class FakePrinterService:
     def __init__(self, capabilities=CAPABILITIES):
         self.capabilities = capabilities
 
-    def get_capabilities(self, printer_name):
+    def get_capabilities(self, printer_name, paper_size_id=None, media_type_id=None):
         return self.capabilities
 
 

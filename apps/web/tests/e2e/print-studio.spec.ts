@@ -27,6 +27,8 @@ type FakeOptions = {
   failedJobs?: number[];
   pendingJobs?: boolean;
   borderlessCapabilities?: boolean;
+  contextualBorderless?: boolean;
+  contextualPreset?: boolean;
 };
 
 async function fakeLoopback(page: Page, options: FakeOptions = {}) {
@@ -101,6 +103,13 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
         body: JSON.stringify([{ name: "Synthetic Printer", isDefault: true }]),
       });
     } else if (url.pathname.endsWith("/capabilities")) {
+      const capabilityPaper = url.searchParams.get("paperSizeId");
+      const capabilityMedia = url.searchParams.get("mediaTypeId");
+      const supportsBorderless = options.contextualBorderless
+        ? capabilityPaper === "4x6" && capabilityMedia === "glossy"
+        : options.borderlessCapabilities === true &&
+          capabilityPaper === "4x6" &&
+          capabilityMedia === "matte";
       await route.fulfill({
         status: 200,
         headers: cors,
@@ -109,16 +118,18 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
           paperSizes: [{ id: "4x6", label: "4 × 6 in" }],
           mediaTypes: [
             { id: "matte", label: "Matte" },
-            ...(options.borderlessCapabilities ? [{ id: "glossy", label: "Glossy" }] : []),
+            ...(options.borderlessCapabilities || options.contextualBorderless
+              ? [{ id: "glossy", label: "Glossy" }]
+              : []),
           ],
           qualityLevels: [
             { id: "high", label: "Driver quality -4", semanticLabel: "High Quality" },
             { id: "custom", label: "Driver custom quality" },
           ],
-          supportsBorderless: options.borderlessCapabilities ?? false,
-          ...(options.borderlessCapabilities ? {
-            borderlessPaperSizeId: "4x6",
-            borderlessMediaTypeId: "matte",
+          supportsBorderless,
+          ...(supportsBorderless ? {
+            borderlessPaperSizeId: capabilityPaper ?? "4x6",
+            borderlessMediaTypeId: capabilityMedia ?? "matte",
             borderlessExpansions: [
               { id: "driver-expansion-middle", label: "Middle", amountMm: 1.25 },
             ],
@@ -152,7 +163,21 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
           paperName: "Matte",
         }]),
       });
-    } else if (url.pathname === "/api/presets" || url.pathname === "/api/logs/prints") {
+    } else if (url.pathname === "/api/presets") {
+      const presets = options.contextualPreset
+        ? [{
+          id: "glossy-preset",
+          name: "Glossy preset",
+          settings: { ...SETTINGS, mediaTypeId: "glossy" },
+        }]
+        : [];
+      await route.fulfill({
+        status: 200,
+        headers: cors,
+        contentType: "application/json",
+        body: JSON.stringify(presets),
+      });
+    } else if (url.pathname === "/api/logs/prints") {
       await route.fulfill({ status: 200, headers: cors, contentType: "application/json", body: "[]" });
     } else if (url.pathname === "/api/images" && method === "POST") {
       const fileName = decodeURIComponent(headers["x-photo-filename"] ?? "");
@@ -341,6 +366,63 @@ test("borderless uses the reported expansion and clears it when the media change
   await expect(borderless).toBeDisabled();
   await expect(borderless).not.toBeChecked();
   await expect(page.getByRole("alert")).toContainText("Borderless selection cleared");
+});
+
+test("capability refresh enables media-specific borderless and clears it when unsupported", async ({ page }) => {
+  const requests = await fakeLoopback(page, {
+    contextualBorderless: true,
+    previewDelayMs: 50,
+  });
+  await page.goto("/print-studio/");
+  await connectWithConfiguredAgent(page);
+  await choosePhotos(page, [
+    { name: "contextual.jpg", mimeType: "image/jpeg", buffer: Buffer.from("contextual photo") },
+  ]);
+  await expect(page.locator(".print-batch-status")).toHaveText("ready");
+
+  const borderless = page.getByRole("checkbox", { name: "Borderless", exact: true });
+  await expect(borderless).toBeDisabled();
+  await page.getByLabel("Media type", { exact: true }).selectOption("glossy");
+  await expect(borderless).toBeEnabled();
+  await borderless.check();
+  await expect(page.getByRole("button", { name: "Print photos one per page" })).toBeEnabled();
+
+  await page.getByLabel("Media type", { exact: true }).selectOption("matte");
+  await expect(borderless).toBeDisabled();
+  await expect(borderless).not.toBeChecked();
+  await expect(page.getByRole("alert")).toContainText("Borderless selection cleared");
+  const printButton = page.getByRole("button", { name: "Print photos one per page" });
+  await expect(printButton).toBeEnabled();
+  await printButton.click();
+  await expect(page.locator(".print-batch-status")).toHaveText("completed");
+
+  const capabilityContexts = requests
+    .filter((request) => request.url.includes("/capabilities"))
+    .map((request) => new URL(`http://localhost${request.url}`).searchParams);
+  expect(capabilityContexts.some((query) =>
+    query.get("paperSizeId") === "4x6" && query.get("mediaTypeId") === "glossy",
+  )).toBe(true);
+  const printSettings = JSON.parse(requests.find((request) =>
+    request.url === "/api/print/jobs" && request.method === "POST",
+  )!.body).settings;
+  expect(printSettings.borderless).toBe(false);
+  expect(printSettings.borderlessExpansionId).toBeNull();
+  expect(printSettings.borderlessExpansionMm).toBeNull();
+});
+
+test("selecting a preset refreshes capabilities for its paper and media context", async ({ page }) => {
+  const requests = await fakeLoopback(page, {
+    contextualBorderless: true,
+    contextualPreset: true,
+  });
+  await page.goto("/print-studio/");
+  await connectWithConfiguredAgent(page);
+
+  await page.getByLabel("Saved preset").selectOption("glossy-preset");
+  await expect(page.getByRole("checkbox", { name: "Borderless", exact: true })).toBeEnabled();
+  expect(requests.some((request) =>
+    request.url.includes("/capabilities?paperSizeId=4x6&mediaTypeId=glossy"),
+  )).toBe(true);
 });
 
 test("crop state is independent per photo and the preview crop is submitted", async ({ page }) => {

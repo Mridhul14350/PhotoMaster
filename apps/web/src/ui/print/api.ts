@@ -64,7 +64,11 @@ export interface PrintApi {
     sheet: SheetLayout,
   ): Promise<PreviewResult>;
   listPrinters(): Promise<PrinterSummary[]>;
-  getPrinterCapabilities(printerName: string): Promise<PrinterCapabilities>;
+  getPrinterCapabilities(
+    printerName: string,
+    paperSizeId: string,
+    mediaTypeId: string,
+  ): Promise<PrinterCapabilities>;
   getPrinterSettings(printerName: string): Promise<PrintSettings>;
   savePrinterSettings(printerName: string, settings: PrintSettings): Promise<void>;
   listProfiles(): Promise<Profile[]>;
@@ -424,9 +428,10 @@ export function createPrintApi(
     listPrinters() {
       return jsonArray("/api/printers", isPrinterSummary);
     },
-    getPrinterCapabilities(printerName) {
+    getPrinterCapabilities(printerName, paperSizeId, mediaTypeId) {
+      const context = new URLSearchParams({ paperSizeId, mediaTypeId });
       return json(
-        `/api/printers/${requiredSegment(printerName, "Printer name")}/capabilities`,
+        `/api/printers/${requiredSegment(printerName, "Printer name")}/capabilities?${context}`,
         { method: "GET" },
         isPrinterCapabilities,
       );

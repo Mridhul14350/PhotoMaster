@@ -40,6 +40,22 @@ type BatchPhoto = {
 
 const previewKey = (settings: PrintSettings, softProof: boolean, crop: CropRect | null) =>
   JSON.stringify({ settings, softProof, crop });
+const capabilityContextKey = (settings: PrintSettings) =>
+  JSON.stringify([settings.printerName, settings.paperSizeId, settings.mediaTypeId]);
+const hasSupportedBorderlessSelection = (
+  capabilities: PrinterCapabilities,
+  settings: PrintSettings,
+) =>
+  capabilities.supportsBorderless &&
+  settings.paperSizeId === capabilities.borderlessPaperSizeId &&
+  settings.mediaTypeId === capabilities.borderlessMediaTypeId &&
+  (capabilities.borderlessExpansions ?? []).some((option) =>
+    option.id === settings.borderlessExpansionId &&
+    typeof option.amountMm === "number" &&
+    Number.isFinite(option.amountMm) &&
+    option.amountMm > 0 &&
+    option.amountMm === settings.borderlessExpansionMm
+  );
 const sheetPreviewKey = (
   settings: PrintSettings,
   softProof: boolean,
@@ -86,6 +102,7 @@ export function PrintStudio() {
   const [api, setApi] = useState<PrintApi | null>(null);
   const [printers, setPrinters] = useState<PrinterSummary[]>([]);
   const [capabilities, setCapabilities] = useState<PrinterCapabilities | null>(null);
+  const [loadedCapabilityContext, setLoadedCapabilityContext] = useState<string | null>(null);
   const [photoSizes, setPhotoSizes] = useState<PhotoSize[]>([]);
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [presets, setPresets] = useState<PrintPreset[]>([]);
@@ -108,6 +125,7 @@ export function PrintStudio() {
   const [batchPaused, setBatchPaused] = useState(false);
   const [uploadPaused, setUploadPaused] = useState(false);
   const attemptId = useRef(0);
+  const capabilityAttemptId = useRef(0);
   const photoFileRef = useRef<HTMLInputElement>(null);
   const photoIdRef = useRef(0);
   const batchBusyRef = useRef(false);
@@ -141,6 +159,9 @@ export function PrintStudio() {
     setConnectionMessage("Connecting to the local Print Agent…");
     setActionError("");
     setApi(null);
+    ++capabilityAttemptId.current;
+    setCapabilities(null);
+    setLoadedCapabilityContext(null);
     let stage = "connection";
     try {
       const client = createPrintApi(connectionDetails);
@@ -165,15 +186,19 @@ export function PrintStudio() {
         availablePrinters.find((printer) => printer.isDefault) ?? availablePrinters[0];
       if (selectedPrinter) {
         stage = "loading printer settings";
-        const [availableCapabilities, printerSettings] = await Promise.all([
-          client.getPrinterCapabilities(selectedPrinter.name),
-          client.getPrinterSettings(selectedPrinter.name),
-        ]);
+        const printerSettings = await client.getPrinterSettings(selectedPrinter.name);
+        const availableCapabilities = await client.getPrinterCapabilities(
+          selectedPrinter.name,
+          printerSettings.paperSizeId,
+          printerSettings.mediaTypeId,
+        );
         if (attempt !== attemptId.current) return;
         setCapabilities(availableCapabilities);
+        setLoadedCapabilityContext(capabilityContextKey(printerSettings));
         setSettings(printerSettings);
       } else {
         setCapabilities(null);
+        setLoadedCapabilityContext(null);
         setSettings(null);
       }
       setConnection("connected");
@@ -185,6 +210,9 @@ export function PrintStudio() {
     } catch (error) {
       if (attempt !== attemptId.current) return;
       setApi(null);
+      ++capabilityAttemptId.current;
+      setCapabilities(null);
+      setLoadedCapabilityContext(null);
       setConnection("error");
       setConnectionMessage(
         `Could not connect to the local Print Agent. [${stage}: ${connectionFailureCode(error)}] Check the URL and token, then try again.`,
@@ -212,6 +240,7 @@ export function PrintStudio() {
 
     return () => {
       ++attemptId.current;
+      ++capabilityAttemptId.current;
     };
   }, [connectWithConnection]);
 
@@ -320,6 +349,7 @@ export function PrintStudio() {
     setConnectionMessage("Print Agent disconnected. The saved URL and token were cleared from this tab.");
     setPrinters([]);
     setCapabilities(null);
+    setLoadedCapabilityContext(null);
     setProfiles([]);
     setPresets([]);
     setRecentJobs([]);
@@ -419,18 +449,26 @@ export function PrintStudio() {
 
   const changePrinter = async (printerName: string) => {
     if (!api) return;
+    const request = ++capabilityAttemptId.current;
     setActionError("");
     setPreview(null);
     setPreviewSettingsKey("");
     setSettings(null);
+    setCapabilities(null);
+    setLoadedCapabilityContext(null);
     try {
-      const [nextCapabilities, nextSettings] = await Promise.all([
-        api.getPrinterCapabilities(printerName),
-        api.getPrinterSettings(printerName),
-      ]);
+      const nextSettings = await api.getPrinterSettings(printerName);
+      const nextCapabilities = await api.getPrinterCapabilities(
+        printerName,
+        nextSettings.paperSizeId,
+        nextSettings.mediaTypeId,
+      );
+      if (request !== capabilityAttemptId.current) return;
       setCapabilities(nextCapabilities);
+      setLoadedCapabilityContext(capabilityContextKey(nextSettings));
       setSettings(nextSettings);
     } catch (error) {
+      if (request !== capabilityAttemptId.current) return;
       setActionError(`Could not load settings for ${printerName}. ${messageOf(error)}`);
     }
   };
@@ -438,29 +476,64 @@ export function PrintStudio() {
   const updateSettings = (change: Partial<PrintSettings>) => {
     if (!settings) return;
     let next = { ...settings, ...change };
-    const paperOrMediaChanged =
+    const capabilityContextChanged =
+      (change.printerName !== undefined && change.printerName !== settings.printerName) ||
       (change.paperSizeId !== undefined && change.paperSizeId !== settings.paperSizeId) ||
       (change.mediaTypeId !== undefined && change.mediaTypeId !== settings.mediaTypeId);
-    if (
-      settings.borderless &&
-      paperOrMediaChanged &&
-      !(
-        capabilities?.supportsBorderless &&
-        next.paperSizeId === capabilities.borderlessPaperSizeId &&
-        next.mediaTypeId === capabilities.borderlessMediaTypeId
-      )
-    ) {
-      next = {
-        ...next,
-        borderless: false,
-        borderlessExpansionId: null,
-        borderlessExpansionMm: null,
-      };
-      setActionError(
-        "Borderless selection cleared because the new paper and media do not have a matching driver capability.",
-      );
-    }
     setSettings(next);
+    if (!capabilityContextChanged) return;
+
+    setLoadedCapabilityContext(null);
+    const request = ++capabilityAttemptId.current;
+    const client = api;
+    if (!client) return;
+    const context = capabilityContextKey(next);
+    void client.getPrinterCapabilities(
+      next.printerName,
+      next.paperSizeId,
+      next.mediaTypeId,
+    ).then((nextCapabilities) => {
+      if (request !== capabilityAttemptId.current) return;
+      setCapabilities(nextCapabilities);
+      setLoadedCapabilityContext(context);
+      if (hasSupportedBorderlessSelection(nextCapabilities, next)) return;
+
+      setSettings((current) => {
+        if (!current || capabilityContextKey(current) !== context) return current;
+        if (
+          !current.borderless &&
+          current.borderlessExpansionId === null &&
+          current.borderlessExpansionMm === null
+        ) return current;
+        return {
+          ...current,
+          borderless: false,
+          borderlessExpansionId: null,
+          borderlessExpansionMm: null,
+        };
+      });
+      if (next.borderless) {
+        setActionError(
+          "Borderless selection cleared because the new paper and media do not have a matching driver capability.",
+        );
+      }
+    }).catch((error: unknown) => {
+      if (request !== capabilityAttemptId.current) return;
+      setLoadedCapabilityContext(null);
+      setSettings((current) => {
+        if (!current || capabilityContextKey(current) !== context) return current;
+        if (!current.borderless && current.borderlessExpansionId === null && current.borderlessExpansionMm === null) {
+          return current;
+        }
+        return {
+          ...current,
+          borderless: false,
+          borderlessExpansionId: null,
+          borderlessExpansionMm: null,
+        };
+      });
+      setActionError(`Could not refresh printer capabilities. ${messageOf(error)}`);
+    });
   };
 
   const updateOrientation = (orientation: PaperOrientation) => {
@@ -484,8 +557,14 @@ export function PrintStudio() {
         ? currentSheetPreviewKey
         : previewKey(settings, softProof, activeCrop)
     );
+  const capabilitiesMatchSettings = !!(
+    settings &&
+    capabilities &&
+    loadedCapabilityContext === capabilityContextKey(settings)
+  );
   const currentBorderlessSupported = !!(
     settings &&
+    capabilitiesMatchSettings &&
     capabilities?.supportsBorderless &&
     settings.paperSizeId === capabilities.borderlessPaperSizeId &&
     settings.mediaTypeId === capabilities.borderlessMediaTypeId
@@ -506,6 +585,7 @@ export function PrintStudio() {
   const canPrint =
     connection === "connected" &&
     !!api &&
+    capabilitiesMatchSettings &&
     !!image &&
     !!settings &&
     !!settings.printerName &&
@@ -1126,7 +1206,7 @@ export function PrintStudio() {
                   value=""
                   onChange={(event) => {
                     const selected = presets.find((preset) => preset.id === event.target.value);
-                    if (selected) setSettings({ ...selected.settings });
+                    if (selected) updateSettings(selected.settings);
                   }}
                   aria-label="Saved preset"
                 >
@@ -1143,6 +1223,7 @@ export function PrintStudio() {
                   value={settings?.paperSizeId ?? ""}
                   onChange={(event) => updateSettings({ paperSizeId: event.target.value })}
                   aria-label="Paper size"
+                  disabled={!capabilitiesMatchSettings}
                 >
                   {capabilities?.paperSizes.map((option) => (
                     <option key={option.id} value={option.id}>{option.label}</option>
@@ -1222,6 +1303,7 @@ export function PrintStudio() {
                   value={settings?.mediaTypeId ?? ""}
                   onChange={(event) => updateSettings({ mediaTypeId: event.target.value })}
                   aria-label="Media type"
+                  disabled={!capabilitiesMatchSettings}
                 >
                   {capabilities?.mediaTypes.map((option) => (
                     <option key={option.id} value={option.id}>{option.label}</option>
@@ -1234,6 +1316,7 @@ export function PrintStudio() {
                   value={settings?.qualityId ?? ""}
                   onChange={(event) => updateSettings({ qualityId: event.target.value })}
                   aria-label="Quality"
+                  disabled={!capabilitiesMatchSettings}
                 >
                   {capabilities?.qualityLevels.map((option) => (
                     <option key={option.id} value={option.id}>
@@ -1321,6 +1404,7 @@ export function PrintStudio() {
                   value={settings?.colorOwner ?? ""}
                   onChange={(event) => updateSettings({ colorOwner: event.target.value as PrintSettings["colorOwner"] })}
                   aria-label="Color owner"
+                  disabled={!capabilitiesMatchSettings}
                 >
                   {(capabilities?.colorOwners ?? []).map((owner) => (
                     <option key={owner} value={owner}>{owner === "app" ? "PhotoMaster" : "Printer driver"}</option>

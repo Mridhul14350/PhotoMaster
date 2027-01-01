@@ -2,6 +2,7 @@
 
 import os
 import base64
+import copy
 import io
 import json
 import math
@@ -785,7 +786,7 @@ class WindowsPrinterAdapter(PrinterAdapter):
         self,
         win32print_module=None,
         win32con_module=None,
-        print_ticket_query: Callable[[str], bytes | str | None] | None = None,
+        print_ticket_query: Callable[[str, object], bytes | str | None] | None = None,
         print_ticket_apply: Callable[[str, object, str], object] | None = None,
     ) -> None:
         try:
@@ -830,7 +831,12 @@ class WindowsPrinterAdapter(PrinterAdapter):
             if record.get("pPrinterName")
         ]
 
-    def get_capabilities(self, printer_name: str) -> PrinterCapabilities:
+    def get_capabilities(
+        self,
+        printer_name: str,
+        paper_size_id: str | None = None,
+        media_type_id: str | None = None,
+    ) -> PrinterCapabilities:
         record = self._printer_record(printer_name)
         api = self._win32print
         constants = self._win32con
@@ -884,6 +890,24 @@ class WindowsPrinterAdapter(PrinterAdapter):
             capability("DC_MEDIATYPES"),
             capability("DC_MEDIATYPENAMES"),
         )
+        has_context = paper_size_id is not None or media_type_id is not None
+        context_devmode = record.get("pDevMode")
+        context_is_valid = not has_context
+        if (
+            has_context
+            and paper_size_id is not None
+            and media_type_id is not None
+            and self._match_option(papers, paper_size_id) is not None
+            and self._match_option(media_types, media_type_id) is not None
+        ):
+            context_devmode = self._context_devmode(
+                context_devmode,
+                paper_size_id,
+                media_type_id,
+            )
+            context_is_valid = context_devmode is not None
+        elif has_context:
+            context_devmode = None
         quality_levels = self._options(capability("DC_QUALITY"), [])
         for option in quality_levels:
             semantic_label = {
@@ -936,19 +960,25 @@ class WindowsPrinterAdapter(PrinterAdapter):
                         )
                     )
         default_ticket_xml = None
-        try:
-            if self._print_ticket_query is not None:
-                borderless_xml = self._print_ticket_query(printer_name)
-            else:
-                borderless_xml = _query_print_capabilities_xml(
-                    printer_name,
-                    record.get("pDevMode"),
-                )
-                default_ticket_xml = _devmode_to_print_ticket_xml(
-                    printer_name,
-                    record.get("pDevMode"),
-                )
-        except Exception:
+        if context_is_valid:
+            try:
+                if self._print_ticket_query is not None:
+                    borderless_xml = self._print_ticket_query(
+                        printer_name,
+                        context_devmode,
+                    )
+                else:
+                    borderless_xml = _query_print_capabilities_xml(
+                        printer_name,
+                        context_devmode,
+                    )
+                    default_ticket_xml = _devmode_to_print_ticket_xml(
+                        printer_name,
+                        context_devmode,
+                    )
+            except Exception:
+                borderless_xml = None
+        else:
             borderless_xml = None
         (
             ticket_supports_borderless,
@@ -956,8 +986,8 @@ class WindowsPrinterAdapter(PrinterAdapter):
             default_expansion_id,
             borderless_default,
         ) = _borderless_capability_data(borderless_xml, default_ticket_xml)
-        paper_id = self._devmode_value(record.get("pDevMode"), "PaperSize")
-        media_id = self._devmode_value(record.get("pDevMode"), "MediaType")
+        paper_id = self._devmode_value(context_devmode, "PaperSize")
+        media_id = self._devmode_value(context_devmode, "MediaType")
         applied_expansions = []
         if (
             ticket_supports_borderless
@@ -966,9 +996,20 @@ class WindowsPrinterAdapter(PrinterAdapter):
         ):
             for option in reported_expansions:
                 try:
+                    if has_context:
+                        candidate_record = self._printer_record(printer_name)
+                        candidate_devmode = self._context_devmode(
+                            candidate_record.get("pDevMode"),
+                            paper_size_id,
+                            media_type_id,
+                        )
+                    else:
+                        candidate_devmode = self._printer_record(printer_name).get("pDevMode")
+                    if candidate_devmode is None:
+                        continue
                     self._print_ticket_apply(
                         printer_name,
-                        self._printer_record(printer_name).get("pDevMode"),
+                        candidate_devmode,
                         option.id,
                     )
                 except Exception:
@@ -995,6 +1036,33 @@ class WindowsPrinterAdapter(PrinterAdapter):
             default_borderless_expansion_id=default_expansion_id,
             borderless_default=borderless_default,
         )
+
+    def _context_devmode(
+        self,
+        devmode,
+        paper_size_id: str,
+        media_type_id: str,
+    ):
+        if devmode is None:
+            return None
+        try:
+            paper_size = int(paper_size_id)
+            media_type = int(media_type_id)
+            paper_flag = self._win32con.DM_PAPERSIZE
+            media_flag = self._win32con.DM_MEDIATYPE
+            try:
+                selected = copy.copy(devmode)
+            except TypeError:
+                # EnumPrinters returns a local DEVMODE snapshot; no system default is written.
+                selected = devmode
+            selected.PaperSize = paper_size
+            selected.MediaType = media_type
+            selected.Fields = (
+                self._devmode_value(selected, "Fields") or 0
+            ) | paper_flag | media_flag
+            return selected
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return None
 
     def get_settings(self, printer_name: str) -> PrintSettings:
         if printer_name in self._settings:

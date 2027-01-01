@@ -52,10 +52,12 @@ CAPABILITIES = PrinterCapabilities(
 class FakePrinterService:
     def __init__(self, capabilities=CAPABILITIES):
         self.capabilities = capabilities
+        self.capability_contexts = []
 
-    def get_capabilities(self, printer_name):
+    def get_capabilities(self, printer_name, paper_size_id=None, media_type_id=None):
         if printer_name != SETTINGS.printer_name:
             raise AgentError("PRINTER_NOT_FOUND", "Printer was not found.", 404)
+        self.capability_contexts.append((paper_size_id, media_type_id))
         return self.capabilities
 
 
@@ -133,6 +135,13 @@ class JobServiceTests(unittest.TestCase):
                 return job
             time.sleep(0.005)
         self.fail(f"job did not reach {status.value}")
+
+    def test_job_validation_requests_capabilities_for_selected_paper_and_media(self):
+        self.assertEqual(self.service._validate_settings(SETTINGS), "4 x 6 in")
+        self.assertEqual(
+            self.printers.capability_contexts,
+            [(SETTINGS.paper_size_id, SETTINGS.media_type_id)],
+        )
 
     def wait_for_terminal_cleanup(self, job_id):
         deadline = time.monotonic() + 3

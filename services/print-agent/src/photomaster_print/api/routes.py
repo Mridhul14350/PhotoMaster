@@ -5,7 +5,7 @@ import math
 from typing import Any
 from urllib.parse import unquote
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -276,10 +276,28 @@ def create_router(application: AgentApplication) -> APIRouter:
         return [printer.to_dict() for printer in printers]
 
     @router.get("/api/printers/{printer_name:path}/capabilities")
-    async def printer_capabilities(printer_name: str) -> dict[str, Any]:
+    async def printer_capabilities(
+        printer_name: str,
+        paper_size_id: str | None = Query(default=None, alias="paperSizeId"),
+        media_type_id: str | None = Query(default=None, alias="mediaTypeId"),
+    ) -> dict[str, Any]:
+        if (
+            (paper_size_id is None) != (media_type_id is None)
+            or (
+                paper_size_id is not None
+                and (not paper_size_id or not media_type_id)
+            )
+        ):
+            raise AgentError(
+                "INVALID_CAPABILITY_CONTEXT",
+                "A paper size and media type must both be selected.",
+                400,
+            )
         capabilities = await run_in_threadpool(
             application.printers.get_capabilities,
             printer_name,
+            paper_size_id,
+            media_type_id,
         )
         return capabilities.to_dict()
 
