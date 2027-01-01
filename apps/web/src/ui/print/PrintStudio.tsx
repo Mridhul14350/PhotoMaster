@@ -208,6 +208,9 @@ export function PrintStudio() {
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [presets, setPresets] = useState<PrintPreset[]>([]);
   const [recentJobs, setRecentJobs] = useState<PrintLogEntry[]>([]);
+  const [queueJobs, setQueueJobs] = useState<PrintJob[]>([]);
+  const [queueRefreshing, setQueueRefreshing] = useState(false);
+  const [queueActionJobId, setQueueActionJobId] = useState<string | null>(null);
   const [settings, setSettings] = useState<PrintSettings | null>(null);
   const [marginsLinked, setMarginsLinked] = useState(true);
   const [image, setImage] = useState<ImageMetadata | null>(null);
@@ -311,11 +314,12 @@ export function PrintStudio() {
       setApi(client);
 
       stage = "loading printer data";
-      const [availablePrinters, availableProfiles, availablePresets, logs, availablePhotoSizes] = await Promise.all([
+      const [availablePrinters, availableProfiles, availablePresets, logs, queuedJobs, availablePhotoSizes] = await Promise.all([
         client.listPrinters(),
         client.listProfiles(),
         client.listPresets(),
         client.listPrintLogs(),
+        client.listPrintQueue(),
         client.listPhotoSizes(),
       ]);
       if (attempt !== attemptId.current) return;
@@ -324,6 +328,7 @@ export function PrintStudio() {
       setProfiles(availableProfiles);
       setPresets(availablePresets);
       setRecentJobs(logs);
+      setQueueJobs(queuedJobs);
       setPhotoSizes(availablePhotoSizes);
       const selectedPrinter =
         availablePrinters.find((printer) => printer.isDefault) ?? availablePrinters[0];
@@ -510,6 +515,27 @@ export function PrintStudio() {
     };
   }, [api, job]);
 
+  useEffect(() => {
+    if (!api) return;
+    let active = true;
+    let timer = 0;
+    const poll = async () => {
+      try {
+        const latest = await api.listPrintQueue();
+        if (active) setQueueJobs(latest);
+      } catch (error) {
+        if (active) setActionError(`Could not refresh the print queue. ${messageOf(error)}`);
+      } finally {
+        if (active) timer = window.setTimeout(() => void poll(), 1500);
+      }
+    };
+    void poll();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [api]);
+
   const startConnection = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (connection === "connecting") return;
@@ -554,6 +580,7 @@ export function PrintStudio() {
     setProfiles([]);
     setPresets([]);
     setRecentJobs([]);
+    setQueueJobs([]);
     setSettings(null);
     setImage(null);
     setPhotos([]);
@@ -1119,11 +1146,47 @@ export function PrintStudio() {
   };
 
   const cancelJob = async () => {
-    if (!api || !job?.canCancel) return;
+    if (!api || !job?.canCancel || queueActionJobId !== null) return;
+    setQueueActionJobId(job.id);
     try {
       setJob(await api.cancelPrintJob(job.id));
+      setQueueJobs(await api.listPrintQueue());
     } catch (error) {
       setActionError(`Print job could not be cancelled. ${messageOf(error)}`);
+    } finally {
+      setQueueActionJobId(null);
+    }
+  };
+
+  const refreshQueue = async () => {
+    if (!api) return;
+    setQueueRefreshing(true);
+    try {
+      setQueueJobs(await api.listPrintQueue());
+    } catch (error) {
+      setActionError(`Could not refresh the print queue. ${messageOf(error)}`);
+    } finally {
+      setQueueRefreshing(false);
+    }
+  };
+
+  const controlQueueJob = async (jobId: string, action: "pause" | "resume" | "cancel") => {
+    if (!api || queueActionJobId !== null) return;
+    setQueueActionJobId(jobId);
+    try {
+      const updated = action === "pause"
+        ? await api.pausePrintJob(jobId)
+        : action === "resume"
+          ? await api.resumePrintJob(jobId)
+          : await api.cancelPrintJob(jobId);
+      setQueueJobs((current) => current.map((item) => item.id === jobId ? updated : item));
+      if (job?.id === jobId) setJob(updated);
+      setActionError("");
+    } catch (error) {
+      const verb = action === "cancel" ? "cancelled" : `${action}d`;
+      setActionError(`Print job could not be ${verb}. ${messageOf(error)}`);
+    } finally {
+      setQueueActionJobId(null);
     }
   };
 
@@ -1995,18 +2058,94 @@ export function PrintStudio() {
                   ? "Print job completed."
                   : job.status === "failed"
                     ? `Print job failed. ${job.errorMessage ?? "Check the printer and try again."}`
+                    : job.status === "unknown"
+                      ? job.statusMessage ?? "The print queue has not confirmed this job's state."
+                      : job.status === "paused"
+                        ? "Print job paused."
                     : `Print job ${job.status}: ${job.progressPercent}%`}
               </p>
               {(job.status === "queued" || job.status === "printing") && (
                 <progress value={job.progressPercent} max={100} aria-label={`Print progress ${job.progressPercent}%`} />
               )}
               {job.canCancel && (
-                <button type="button" className="secondary small-button" onClick={() => void cancelJob()}>
+                <button
+                  type="button"
+                  className="secondary small-button"
+                  onClick={() => void cancelJob()}
+                  disabled={queueActionJobId !== null}
+                >
                   Cancel print job
                 </button>
               )}
             </div>
           )}
+          <div className="print-recent-jobs">
+            <div className="print-queue-heading">
+              <h3>PhotoMaster print queue</h3>
+              <button
+                type="button"
+                className="secondary small-button"
+                onClick={() => void refreshQueue()}
+                disabled={!api || queueRefreshing || queueActionJobId !== null}
+              >
+                {queueRefreshing ? "Refreshing…" : "Refresh queue"}
+              </button>
+            </div>
+            <p className="print-muted-copy">
+              Cancelling a job cannot recall pages already sent to the printer.
+            </p>
+            {queueJobs.length === 0 ? (
+              <p className="print-muted-copy">No print jobs have been submitted from this agent.</p>
+            ) : (
+              <ul>
+                {queueJobs.map((queueJob) => (
+                  <li key={queueJob.id}>
+                    <strong>{queueJob.imageSummary ?? "Print job"}</strong>
+                    {" · "}{queueJob.printerName ?? "Printer"}
+                    {" · "}{queueJob.status}
+                    {" · "}{queueJob.progressPercent}%
+                    {queueJob.submittedAt && (
+                      <> · <time dateTime={queueJob.submittedAt}>{new Date(queueJob.submittedAt).toLocaleString()}</time></>
+                    )}
+                    {queueJob.statusMessage && <p>{queueJob.statusMessage}</p>}
+                    {queueActionJobId === queueJob.id && <p role="status">Updating print queue…</p>}
+                    <div className="print-queue-actions">
+                      {queueJob.canPause && (
+                        <button
+                          type="button"
+                          className="secondary small-button"
+                          onClick={() => void controlQueueJob(queueJob.id, "pause")}
+                          disabled={queueActionJobId !== null}
+                        >
+                          Pause
+                        </button>
+                      )}
+                      {queueJob.canResume && (
+                        <button
+                          type="button"
+                          className="secondary small-button"
+                          onClick={() => void controlQueueJob(queueJob.id, "resume")}
+                          disabled={queueActionJobId !== null}
+                        >
+                          Resume
+                        </button>
+                      )}
+                      {queueJob.canCancel && (
+                        <button
+                          type="button"
+                          className="secondary small-button"
+                          onClick={() => void controlQueueJob(queueJob.id, "cancel")}
+                          disabled={queueActionJobId !== null}
+                        >
+                          Cancel
+                        </button>
+                      )}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
           <div className="print-recent-jobs">
             <h3>Recent local print jobs</h3>
             {recentJobs.length === 0 ? (

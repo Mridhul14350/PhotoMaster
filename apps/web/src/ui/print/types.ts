@@ -125,10 +125,18 @@ export type PrintPreset = { id: string; name: string; settings: PrintSettings };
 
 export type PrintJob = {
   id: string;
-  status: "queued" | "printing" | "completed" | "failed" | "cancelled";
+  status: "queued" | "printing" | "paused" | "completed" | "failed" | "cancelled" | "unknown";
   progressPercent: number;
   canCancel: boolean;
+  canPause?: boolean;
+  canResume?: boolean;
   errorMessage?: string;
+  printerName?: string;
+  imageSummary?: string;
+  createdAt?: string;
+  submittedAt?: string;
+  spoolerJobId?: number;
+  statusMessage?: string;
 };
 
 export type PrintLogEntry = {

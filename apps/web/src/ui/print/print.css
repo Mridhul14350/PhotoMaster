@@ -285,6 +285,13 @@
   font-size: 14px;
 }
 
+.print-queue-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 .print-image-metadata p,
 .print-job-status p,
 .print-batch p,
@@ -438,6 +445,13 @@
   padding-inline-start: 18px;
   color: var(--muted);
   font-size: 13px;
+}
+
+.print-queue-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 12px;
 }
 
 .print-visually-hidden {

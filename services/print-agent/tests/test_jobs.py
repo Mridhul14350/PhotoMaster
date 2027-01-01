@@ -18,6 +18,7 @@ from photomaster_print.models import (
     FitMode,
     OrientationMode,
     PaperSizeOption,
+    PrintJob,
     PrintJobStatus,
     PrintOption,
     PrintPhoto,
@@ -71,6 +72,7 @@ class FakePrintAdapter:
         self.resolution = (254, 254)
         self.resolution_entered = threading.Event()
         self.resolution_release = threading.Event()
+        self.hold_resolution = False
         self.submit_entered = threading.Event()
         self.submission_release = threading.Event()
         self.exception_release = threading.Event()
@@ -83,6 +85,8 @@ class FakePrintAdapter:
 
     def get_resolution(self, settings):
         self.resolution_entered.set()
+        if self.hold_resolution:
+            self.resolution_release.wait(2)
         if self.resolution_release.is_set():
             return self.resolution
         return self.resolution
@@ -187,6 +191,140 @@ class JobServiceTests(unittest.TestCase):
         self.assertEqual(logs[0].job_status, PrintJobStatus.COMPLETED)
         self.assertEqual(logs[0].image_file_name, "photo.png")
         self.assertEqual(logs[0].printer_name, SETTINGS.printer_name)
+
+    def test_pause_resume_cancel_use_owned_spooler_job(self):
+        spooler = {"status": "printing"}
+
+        def submit_pages(pages, settings, progress, cancelled, job_started):
+            job_started(41)
+            self.adapter.submit(pages[0], settings, progress, cancelled)
+
+        self.adapter.submit_pages_with_job_id = submit_pages
+        self.adapter.get_spooler_job_status = lambda _printer, _job_id: spooler["status"]
+
+        def pause(_printer, _job_id):
+            spooler["status"] = "paused"
+
+        def resume(_printer, _job_id):
+            spooler["status"] = "printing"
+
+        def cancel(_printer, _job_id):
+            spooler["status"] = "cancelled"
+
+        self.adapter.pause_spooler_job = pause
+        self.adapter.resume_spooler_job = resume
+        self.adapter.cancel_spooler_job = cancel
+
+        with self.assertRaises(AgentError) as raised:
+            self.service.pause("not-a-photomaster-job")
+        self.assertEqual(raised.exception.code, "JOB_NOT_FOUND")
+
+        queued = self.service.create(self.image_id, SETTINGS)
+        self.assertTrue(self.adapter.submit_entered.wait(2))
+        persisted = StateStore(self.database).get_queue_job(queued.id)
+        self.assertIsNotNone(persisted)
+        self.assertEqual(persisted.spooler_job_id, 41)
+        self.assertEqual(self.service.get(queued.id).spooler_job_id, 41)
+        self.assertEqual(self.service._spooler_status(persisted), "printing")
+
+        paused = self.service.pause(queued.id)
+        self.assertEqual(paused.status, PrintJobStatus.PAUSED)
+        resumed = self.service.resume(queued.id)
+        self.assertEqual(resumed.status, PrintJobStatus.PRINTING)
+        cancelled = self.service.cancel(queued.id)
+        self.assertEqual(cancelled.status, PrintJobStatus.CANCELLED)
+        self.assertEqual(self.store.get_queue_job(queued.id).status, PrintJobStatus.CANCELLED)
+
+    def test_paused_local_job_blocks_another_job_and_can_be_cancelled(self):
+        self.adapter.hold_resolution = True
+        queued = self.service.create(self.image_id, SETTINGS)
+        self.assertTrue(self.adapter.resolution_entered.wait(2))
+
+        paused = self.service.pause(queued.id)
+        self.assertEqual(paused.status, PrintJobStatus.PAUSED)
+        with self.assertRaises(AgentError) as raised:
+            self.service.create(self.image_id, SETTINGS)
+        self.assertEqual(raised.exception.code, "JOB_ALREADY_ACTIVE")
+
+        self.service.cancel(queued.id)
+        self.adapter.resolution_release.set()
+        cancelled = self.wait_for_status(queued.id, PrintJobStatus.CANCELLED)
+        self.assertEqual(cancelled.status, PrintJobStatus.CANCELLED)
+
+    def test_missing_spooler_job_is_reported_as_unknown(self):
+        from datetime import datetime
+
+        job = PrintJob(
+            "persisted-job",
+            PrintJobStatus.PRINTING,
+            20,
+            True,
+            printer_name=SETTINGS.printer_name,
+            image_summary="photo.png",
+            created_at=datetime.now().astimezone().isoformat(),
+            spooler_job_id=73,
+        )
+        self.store.save_queue_job(job)
+        self.store.save_queue_job(
+            PrintJob(
+                "completed-job",
+                PrintJobStatus.COMPLETED,
+                100,
+                False,
+                printer_name=SETTINGS.printer_name,
+                image_summary="older-photo.png",
+                created_at=datetime.now().astimezone().isoformat(),
+            )
+        )
+        self.adapter.get_spooler_job_status = lambda _printer, _job_id: None
+
+        listed = self.service.list_queue()
+
+        self.assertEqual(listed[0].status, PrintJobStatus.UNKNOWN)
+        self.assertEqual([entry.id for entry in listed], [job.id])
+        self.assertFalse(listed[0].can_cancel)
+        self.assertIsNotNone(listed[0].status_message)
+        self.assertEqual(self.store.get_queue_job(job.id).status, PrintJobStatus.UNKNOWN)
+        with self.assertRaises(AgentError):
+            self.service.pause(job.id)
+        with self.assertRaises(AgentError):
+            self.service.cancel(job.id)
+
+    def test_submitted_job_without_spooler_id_is_never_marked_completed(self):
+        def submit_pages(pages, settings, progress, cancelled, job_started):
+            job_started(None)
+            self.adapter.submit(pages[0], settings, progress, cancelled)
+
+        self.adapter.submit_pages_with_job_id = submit_pages
+        queued = self.service.create(self.image_id, SETTINGS)
+        unconfirmed = self.wait_for_status(queued.id, PrintJobStatus.UNKNOWN)
+
+        self.assertIsNotNone(unconfirmed.submitted_at)
+        self.assertIsNone(unconfirmed.spooler_job_id)
+        self.assertIn("not confirmed", unconfirmed.status_message)
+
+    def test_rejected_spooler_control_is_not_reported_as_success(self):
+        from datetime import datetime
+
+        job = PrintJob(
+            "rejected-job",
+            PrintJobStatus.PRINTING,
+            20,
+            True,
+            printer_name=SETTINGS.printer_name,
+            image_summary="photo.png",
+            created_at=datetime.now().astimezone().isoformat(),
+            spooler_job_id=74,
+        )
+        self.store.save_queue_job(job)
+        self.adapter.get_spooler_job_status = lambda _printer, _job_id: "printing"
+        self.adapter.pause_spooler_job = lambda _printer, _job_id: None
+
+        with self.assertRaises(AgentError) as raised:
+            self.service.pause(job.id)
+
+        self.assertEqual(raised.exception.code, "PRINT_JOB_STATE_UNKNOWN")
+        self.assertEqual(self.store.get_queue_job(job.id).status, PrintJobStatus.UNKNOWN)
 
     def test_n_up_job_submits_all_ordered_crops_as_one_paginated_job(self):
         image_ids = []

@@ -33,9 +33,11 @@ class OrientationMode(str, Enum):
 class PrintJobStatus(str, Enum):
     QUEUED = "queued"
     PRINTING = "printing"
+    PAUSED = "paused"
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    UNKNOWN = "unknown"
 
 
 def _camel_case(name: str) -> str:
@@ -275,11 +277,28 @@ class PrintJob(JsonModel):
     progress_percent: float
     can_cancel: bool
     error_message: str | None = None
+    printer_name: str | None = None
+    image_summary: str | None = None
+    created_at: str | None = None
+    submitted_at: str | None = None
+    spooler_job_id: int | None = None
+    can_pause: bool = False
+    can_resume: bool = False
+    status_message: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         result = super().to_dict()
-        if self.error_message is None:
-            result.pop("errorMessage")
+        for field_name in (
+            "error_message",
+            "printer_name",
+            "image_summary",
+            "created_at",
+            "submitted_at",
+            "spooler_job_id",
+            "status_message",
+        ):
+            if getattr(self, field_name) is None:
+                result.pop(_camel_case(field_name))
         return result
 
 

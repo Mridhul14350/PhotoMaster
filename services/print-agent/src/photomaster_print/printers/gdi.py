@@ -174,6 +174,26 @@ class GDIPrintAdapter:
         progress: Callable[[int], None],
         cancelled: threading.Event,
     ) -> None:
+        self._submit_pages(pages, settings, progress, cancelled, None)
+
+    def submit_pages_with_job_id(
+        self,
+        pages: list[Image.Image],
+        settings: PrintSettings,
+        progress: Callable[[int], None],
+        cancelled: threading.Event,
+        job_started: Callable[[int | None], None],
+    ) -> None:
+        self._submit_pages(pages, settings, progress, cancelled, job_started)
+
+    def _submit_pages(
+        self,
+        pages: list[Image.Image],
+        settings: PrintSettings,
+        progress: Callable[[int], None],
+        cancelled: threading.Event,
+        job_started: Callable[[int], None] | None,
+    ) -> None:
         if not pages:
             raise AgentError("PRINT_SUBMISSION_FAILED", "The print job has no pages.", 400)
         with self._lock:
@@ -223,8 +243,14 @@ class GDIPrintAdapter:
             abort_if_cancelled()
             if self.can_cancel:
                 self._win32print.SetAbortProc(hdc, abort_proc)
-            dc.StartDoc("PhotoMaster print job")
+            spooler_job_id = dc.StartDoc("PhotoMaster print job")
             document_started = True
+            if job_started is not None:
+                job_started(
+                    spooler_job_id
+                    if isinstance(spooler_job_id, int) and spooler_job_id > 0
+                    else None
+                )
             progress(10)
             page_copies = 1 if self._native_copies_applied else settings.copies
             total_pages = len(pages) * page_copies
@@ -283,6 +309,99 @@ class GDIPrintAdapter:
                 dc.DeleteDC()
             except Exception:
                 pass
+
+    def get_spooler_job_status(self, printer_name: str, spooler_job_id: int) -> str | None:
+        printer = None
+        try:
+            printer = self._win32print.OpenPrinter(printer_name)
+            job = self._win32print.GetJob(printer, spooler_job_id, 2)
+        except Exception:
+            return None
+        finally:
+            if printer is not None:
+                try:
+                    self._win32print.ClosePrinter(printer)
+                except Exception:
+                    pass
+        if not isinstance(job, dict):
+            return None
+        status = job.get("Status", 0)
+        if isinstance(status, bool) or not isinstance(status, int):
+            return None
+        flags = self._win32print
+        if status & getattr(flags, "JOB_STATUS_PAUSED", 0):
+            return "paused"
+        if status & getattr(flags, "JOB_STATUS_DELETED", 0):
+            return "cancelled"
+        if status & getattr(flags, "JOB_STATUS_ERROR", 0):
+            return "failed"
+        if status & getattr(flags, "JOB_STATUS_PRINTING", 0):
+            return "printing"
+        if status & (
+            getattr(flags, "JOB_STATUS_SPOOLING", 0)
+            | getattr(flags, "JOB_STATUS_QUEUED", 0)
+            | getattr(flags, "JOB_STATUS_RESTART", 0)
+        ):
+            return "queued"
+        if status & (
+            getattr(flags, "JOB_STATUS_COMPLETE", 0)
+            | getattr(flags, "JOB_STATUS_PRINTED", 0)
+        ):
+            return "completed"
+        return None
+
+    def pause_spooler_job(self, printer_name: str, spooler_job_id: int) -> None:
+        self._control_spooler_job(printer_name, spooler_job_id, "JOB_CONTROL_PAUSE")
+
+    def resume_spooler_job(self, printer_name: str, spooler_job_id: int) -> None:
+        self._control_spooler_job(printer_name, spooler_job_id, "JOB_CONTROL_RESUME")
+
+    def cancel_spooler_job(self, printer_name: str, spooler_job_id: int) -> None:
+        self._control_spooler_job(printer_name, spooler_job_id, "JOB_CONTROL_DELETE")
+
+    def can_control_spooler_job(self, action: str) -> bool:
+        control_name = {
+            "pause": "JOB_CONTROL_PAUSE",
+            "resume": "JOB_CONTROL_RESUME",
+            "cancel": "JOB_CONTROL_DELETE",
+        }.get(action)
+        return (
+            control_name is not None
+            and callable(getattr(self._win32print, "SetJob", None))
+            and getattr(self._win32print, control_name, None) is not None
+        )
+
+    def _control_spooler_job(
+        self,
+        printer_name: str,
+        spooler_job_id: int,
+        control_name: str,
+    ) -> None:
+        command = getattr(self._win32print, control_name, None)
+        if command is None:
+            raise AgentError(
+                "PRINT_QUEUE_CONTROL_UNAVAILABLE",
+                "The Windows print queue does not support this job control.",
+                503,
+            )
+        printer = None
+        try:
+            printer = self._win32print.OpenPrinter(printer_name)
+            result = self._win32print.SetJob(printer, spooler_job_id, 0, None, command)
+            if result is False:
+                raise RuntimeError("The print queue rejected the job control.")
+        except Exception as error:
+            raise AgentError(
+                "PRINT_QUEUE_CONTROL_FAILED",
+                "The print queue did not confirm the requested job control.",
+                409,
+            ) from error
+        finally:
+            if printer is not None:
+                try:
+                    self._win32print.ClosePrinter(printer)
+                except Exception:
+                    pass
 
     def close(self) -> None:
         """Release a prepared device context when a job exits before submission."""

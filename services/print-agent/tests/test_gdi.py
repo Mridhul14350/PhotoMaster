@@ -221,6 +221,71 @@ def _gdi_adapter():
 
 
 class GdiComposerIntegrationTests(unittest.TestCase):
+    def test_submission_captures_spooler_id_and_queue_controls_use_set_job(self):
+        adapter, printer, ui, _gui, _imagewin, _con = _gdi_adapter()
+        adapter.get_resolution(GDI_SETTINGS)
+        ui.context.StartDoc = lambda _name: 47
+        captured_ids = []
+        with Image.new("RGB", (4, 6), "white") as page:
+            adapter.submit_pages_with_job_id(
+                [page],
+                GDI_SETTINGS,
+                lambda _value: None,
+                threading.Event(),
+                captured_ids.append,
+            )
+
+        printer.JOB_STATUS_PAUSED = 1
+        printer.JOB_STATUS_DELETED = 2
+        printer.JOB_STATUS_ERROR = 4
+        printer.JOB_STATUS_PRINTING = 8
+        printer.JOB_STATUS_SPOOLING = 16
+        printer.JOB_STATUS_QUEUED = 32
+        printer.JOB_STATUS_RESTART = 64
+        printer.JOB_STATUS_COMPLETE = 128
+        printer.JOB_STATUS_PRINTED = 256
+        printer.GetJob = lambda _handle, job_id, _level: {
+            "JobId": job_id,
+            "Status": printer.JOB_STATUS_PAUSED,
+        }
+        printer.JOB_CONTROL_PAUSE = 10
+        printer.JOB_CONTROL_DELETE = 11
+        calls = []
+        printer.SetJob = lambda *args: calls.append(args)
+
+        self.assertEqual(captured_ids, [47])
+        self.assertEqual(adapter.get_spooler_job_status(SETTINGS.printer_name, 47), "paused")
+        adapter.pause_spooler_job(SETTINGS.printer_name, 47)
+        self.assertEqual(calls[0][1:], (47, 0, None, printer.JOB_CONTROL_PAUSE))
+        adapter.cancel_spooler_job(SETTINGS.printer_name, 47)
+        self.assertEqual(calls[1][4], printer.JOB_CONTROL_DELETE)
+
+    def test_missing_spooler_job_is_not_reported_as_completed(self):
+        adapter, printer, _ui, _gui, _imagewin, _con = _gdi_adapter()
+
+        def missing_job(_handle, _job_id, _level):
+            raise OSError("job disappeared")
+
+        printer.GetJob = missing_job
+
+        self.assertIsNone(adapter.get_spooler_job_status(SETTINGS.printer_name, 52))
+
+    def test_submission_without_a_spooler_id_is_reported_as_unconfirmed(self):
+        adapter, _printer, ui, _gui, _imagewin, _con = _gdi_adapter()
+        adapter.get_resolution(GDI_SETTINGS)
+        ui.context.StartDoc = lambda _name: 0
+        captured_ids = []
+        with Image.new("RGB", (4, 6), "white") as page:
+            adapter.submit_pages_with_job_id(
+                [page],
+                GDI_SETTINGS,
+                lambda _value: None,
+                threading.Event(),
+                captured_ids.append,
+            )
+
+        self.assertEqual(captured_ids, [None])
+
     def test_high_speed_ticket_application_does_not_require_borderless(self):
         class NativeFunction:
             def __init__(self, result):
@@ -418,11 +483,13 @@ class GdiComposerIntegrationTests(unittest.TestCase):
                 while service.get(queued.id).status not in (
                     PrintJobStatus.COMPLETED,
                     PrintJobStatus.FAILED,
+                    PrintJobStatus.UNKNOWN,
                 ) and time.monotonic() < deadline:
                     time.sleep(0.005)
 
             job = service.get(queued.id)
-            self.assertEqual(job.status, PrintJobStatus.COMPLETED)
+            self.assertEqual(job.status, PrintJobStatus.UNKNOWN)
+            self.assertIn("not confirmed", job.status_message)
             composer.assert_called_once()
             self.assertEqual(
                 composer.call_args.args[1],

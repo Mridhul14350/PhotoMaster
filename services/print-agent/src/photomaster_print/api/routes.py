@@ -530,6 +530,21 @@ def create_router(application: AgentApplication) -> APIRouter:
         )
         return job.to_dict()
 
+    @router.get("/api/print/queue")
+    async def print_queue() -> list[dict[str, Any]]:
+        jobs = await run_in_threadpool(application.jobs.list_queue)
+        return [job.to_dict() for job in jobs]
+
+    @router.post("/api/print/jobs/{job_id:path}/pause")
+    async def pause_job(job_id: str) -> dict[str, Any]:
+        job = await run_in_threadpool(application.jobs.pause, job_id)
+        return job.to_dict()
+
+    @router.post("/api/print/jobs/{job_id:path}/resume")
+    async def resume_job(job_id: str) -> dict[str, Any]:
+        job = await run_in_threadpool(application.jobs.resume, job_id)
+        return job.to_dict()
+
     @router.post("/api/print/jobs/{job_id:path}/cancel")
     async def cancel_job(job_id: str) -> dict[str, Any]:
         job = await run_in_threadpool(application.jobs.cancel, job_id)

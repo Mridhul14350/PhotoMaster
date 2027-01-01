@@ -51,6 +51,7 @@ class ModelContractTests(unittest.TestCase):
                 "profileId": None,
                 "renderingIntent": "relative_colorimetric",
                 "colorOwner": "driver",
+                "copies": 1,
                 "margins": {
                     "topMm": 0.0,
                     "rightMm": 0.0,
@@ -134,7 +135,14 @@ class ModelContractTests(unittest.TestCase):
             ),
             (
                 PrintJob("job-1", PrintJobStatus.QUEUED, 0, True),
-                {"id": "job-1", "status": "queued", "progressPercent": 0, "canCancel": True},
+                {
+                    "id": "job-1",
+                    "status": "queued",
+                    "progressPercent": 0,
+                    "canCancel": True,
+                    "canPause": False,
+                    "canResume": False,
+                },
             ),
             (
                 PrintJob("job-2", PrintJobStatus.FAILED, 100, False, "Driver error"),
@@ -143,6 +151,8 @@ class ModelContractTests(unittest.TestCase):
                     "status": "failed",
                     "progressPercent": 100,
                     "canCancel": False,
+                    "canPause": False,
+                    "canResume": False,
                     "errorMessage": "Driver error",
                 },
             ),
@@ -179,7 +189,7 @@ class ModelContractTests(unittest.TestCase):
         self.assertEqual([value.value for value in ColorOwner], ["app", "driver"])
         self.assertEqual(
             [value.value for value in PrintJobStatus],
-            ["queued", "printing", "completed", "failed", "cancelled"],
+            ["queued", "printing", "paused", "completed", "failed", "cancelled", "unknown"],
         )
 
     def test_agent_error_contains_http_status_and_structured_api_body(self):

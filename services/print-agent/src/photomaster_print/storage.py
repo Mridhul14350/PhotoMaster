@@ -14,6 +14,7 @@ from .models import (
     OrientationMode,
     PrintJobStatus,
     PrintLogEntry,
+    PrintJob,
     PageMargins,
     PrintSettings,
     RenderingIntent,
@@ -46,6 +47,11 @@ class StateStore:
                     paper_name TEXT NOT NULL,
                     profile_name TEXT,
                     job_status TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS print_queue_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    job_json TEXT NOT NULL
                 );
                 """
             )
@@ -182,3 +188,61 @@ class StateStore:
                 job_status,
             ) in rows
         ]
+
+    def save_queue_job(self, job: PrintJob) -> None:
+        if job.created_at is None:
+            raise AgentError("INVALID_PRINT_JOB", "The queue job timestamp is missing.", 400)
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO print_queue_jobs (job_id, created_at, job_json)
+                VALUES (?, ?, ?)
+                ON CONFLICT(job_id) DO UPDATE SET
+                    created_at = excluded.created_at,
+                    job_json = excluded.job_json
+                """,
+                (
+                    job.id,
+                    job.created_at,
+                    json.dumps(job.to_dict(), separators=(",", ":")),
+                ),
+            )
+
+    def get_queue_job(self, job_id: str) -> PrintJob | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT job_json FROM print_queue_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+        return _queue_job_from_json(row[0]) if row is not None else None
+
+    def list_queue_jobs(self, limit: int = 50) -> list[PrintJob]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT job_json FROM print_queue_jobs
+                ORDER BY created_at DESC, job_id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [_queue_job_from_json(row[0]) for row in rows]
+
+
+def _queue_job_from_json(value: str) -> PrintJob:
+    payload = json.loads(value)
+    return PrintJob(
+        id=payload["id"],
+        status=PrintJobStatus(payload["status"]),
+        progress_percent=payload["progressPercent"],
+        can_cancel=payload["canCancel"],
+        error_message=payload.get("errorMessage"),
+        printer_name=payload.get("printerName"),
+        image_summary=payload.get("imageSummary"),
+        created_at=payload.get("createdAt"),
+        submitted_at=payload.get("submittedAt"),
+        spooler_job_id=payload.get("spoolerJobId"),
+        can_pause=payload.get("canPause", False),
+        can_resume=payload.get("canResume", False),
+        status_message=payload.get("statusMessage"),
+    )

@@ -108,5 +108,9 @@ do not perform registry changes or physical printing:
 - With an operator present, submit a test photo and request cancellation of a
   second cancellable job; confirm each terminal status and local log reflect
   the driver's actual outcome, including whether cancellation was acknowledged.
+- With a queued test job, use the PhotoMaster print queue to pause, resume, and
+  cancel it; confirm only that job changes in Windows. If the spooler no longer
+  reports a mapped job or rejects a control, the queue must show an unknown
+  state rather than claiming success.
 - Run `uninstall-protocol` and verify only this package's per-user registration
   was removed.

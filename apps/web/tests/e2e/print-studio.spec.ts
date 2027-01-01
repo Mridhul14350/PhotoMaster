@@ -43,6 +43,7 @@ type FakeOptions = {
   failedSettingsSaves?: number[];
   settingsSaveDelayMs?: number;
   firstSettingsSaveDelayMs?: number;
+  holdJobs?: boolean;
 };
 
 async function fakeLoopback(page: Page, options: FakeOptions = {}) {
@@ -67,7 +68,10 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
     } : {}),
   };
   const failedUploads = new Set(options.failedUploads ?? []);
-  const jobs = new Map<string, { status: "queued" | "completed" | "failed"; errorMessage?: string }>();
+  const jobs = new Map<string, {
+    status: "queued" | "printing" | "paused" | "completed" | "failed" | "cancelled" | "unknown";
+    errorMessage?: string;
+  }>();
   const requests: { url: string; method: string; headers: Record<string, string>; body: string }[] = [];
 
   await page.route(`${API}/**`, async (route: Route) => {
@@ -357,6 +361,26 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
           settingsRevision: JSON.parse(body).settings.fitMode,
         }),
       });
+    } else if (url.pathname === "/api/print/queue" && method === "GET") {
+      await route.fulfill({
+        status: 200,
+        headers: cors,
+        contentType: "application/json",
+        body: JSON.stringify([...jobs.entries()]
+          .filter(([, job]) => ["queued", "printing", "paused", "unknown"].includes(job.status))
+          .map(([id, job]) => ({
+            id,
+            status: job.status,
+            progressPercent: job.status === "queued" ? 0 : 50,
+            canCancel: ["queued", "printing", "paused"].includes(job.status),
+            canPause: ["queued", "printing"].includes(job.status),
+            canResume: job.status === "paused",
+            printerName: "Synthetic Printer",
+            imageSummary: "synthetic-photo.svg",
+            createdAt: "2030-01-01T00:00:00.000Z",
+            submittedAt: "2030-01-01T00:00:01.000Z",
+          }))),
+      });
     } else if (url.pathname === "/api/print/jobs" && method === "POST") {
       const id = `synthetic-job-${++jobNumber}`;
       const status = options.pendingJobs
@@ -378,10 +402,31 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
           ...(status === "failed" ? { errorMessage: "Synthetic print failure." } : {}),
         }),
       });
+    } else if (/^\/api\/print\/jobs\/synthetic-job-\d+\/(pause|resume|cancel)$/.test(url.pathname) && method === "POST") {
+      const [, id, action] = /^\/api\/print\/jobs\/(synthetic-job-\d+)\/(pause|resume|cancel)$/.exec(url.pathname)!;
+      const job = jobs.get(id)!;
+      job.status = action === "pause" ? "paused" : action === "resume" ? "printing" : "cancelled";
+      await route.fulfill({
+        status: 200,
+        headers: cors,
+        contentType: "application/json",
+        body: JSON.stringify({
+          id,
+          status: job.status,
+          progressPercent: 50,
+          canCancel: ["queued", "printing", "paused"].includes(job.status),
+          canPause: ["queued", "printing"].includes(job.status),
+          canResume: job.status === "paused",
+          printerName: "Synthetic Printer",
+          imageSummary: "synthetic-photo.svg",
+          createdAt: "2030-01-01T00:00:00.000Z",
+          submittedAt: "2030-01-01T00:00:01.000Z",
+        }),
+      });
     } else if (/^\/api\/print\/jobs\/synthetic-job-\d+$/.test(url.pathname)) {
       const id = url.pathname.split("/").at(-1)!;
       const job = jobs.get(id)!;
-      if (job.status === "queued") {
+      if (job.status === "queued" && !options.holdJobs) {
         const number = Number(id.split("-").at(-1));
         job.status = options.failedJobs?.includes(number) ? "failed" : "completed";
         if (job.status === "failed") job.errorMessage = "Synthetic print failure.";
@@ -1271,6 +1316,34 @@ test("copy count is visible in the preview and sent with the print job", async (
   const printRequest = await printRequestPromise;
   expect(JSON.parse(printRequest.postData() ?? "{}").settings.copies).toBe(3);
   expect(requests.some((request) => request.url.endsWith("/preview"))).toBe(true);
+});
+
+test("PhotoMaster queue exposes confirmed pause, resume, cancel, and refresh actions", async ({ page }) => {
+  const requests = await fakeLoopback(page, { pendingJobs: true, holdJobs: true });
+  await page.goto("/print-studio/");
+  await connectWithConfiguredAgent(page);
+  await choosePhotos(page, {
+    name: "queue-photo.jpg",
+    mimeType: "image/jpeg",
+    buffer: Buffer.from("synthetic image bytes"),
+  });
+  await expect(page.getByRole("button", { name: "Print photos one per page" })).toBeEnabled();
+  await page.getByRole("button", { name: "Print photos one per page" }).click();
+
+  const queue = page.locator(".print-recent-jobs").filter({ hasText: "PhotoMaster print queue" });
+  await expect(queue).toContainText("synthetic-photo.svg");
+  await page.getByRole("button", { name: "Pause", exact: true }).click();
+  await expect(queue).toContainText("paused");
+  await page.getByRole("button", { name: "Resume", exact: true }).click();
+  await expect(queue).toContainText("printing");
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(queue).toContainText("cancelled");
+  await page.getByRole("button", { name: "Refresh queue" }).click();
+
+  expect(requests.some((request) => request.url === "/api/print/queue" && request.method === "GET")).toBe(true);
+  expect(requests.some((request) => request.url.endsWith("/pause") && request.method === "POST")).toBe(true);
+  expect(requests.some((request) => request.url.endsWith("/resume") && request.method === "POST")).toBe(true);
+  expect(requests.some((request) => request.url.endsWith("/cancel") && request.method === "POST")).toBe(true);
 });
 
 test("upload failure pauses later selected photos until Continue uploads them", async ({ page }) => {

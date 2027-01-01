@@ -87,7 +87,10 @@ export interface PrintApi {
     sheet: SheetLayout,
   ): Promise<PrintJob>;
   getPrintJob(jobId: string): Promise<PrintJob>;
+  listPrintQueue(): Promise<PrintJob[]>;
   cancelPrintJob(jobId: string): Promise<PrintJob>;
+  pausePrintJob(jobId: string): Promise<PrintJob>;
+  resumePrintJob(jobId: string): Promise<PrintJob>;
   listPresets(): Promise<PrintPreset[]>;
   listPrintLogs(): Promise<PrintLogEntry[]>;
 }
@@ -271,13 +274,23 @@ function isPrintJob(value: unknown): value is PrintJob {
     (
       value.status === "queued" ||
       value.status === "printing" ||
+      value.status === "paused" ||
       value.status === "completed" ||
       value.status === "failed" ||
-      value.status === "cancelled"
+      value.status === "cancelled" ||
+      value.status === "unknown"
     ) &&
     isFiniteNumber(value.progressPercent) &&
     typeof value.canCancel === "boolean" &&
-    (value.errorMessage === undefined || isString(value.errorMessage));
+    (value.canPause === undefined || typeof value.canPause === "boolean") &&
+    (value.canResume === undefined || typeof value.canResume === "boolean") &&
+    (value.errorMessage === undefined || isString(value.errorMessage)) &&
+    (value.printerName === undefined || isString(value.printerName)) &&
+    (value.imageSummary === undefined || isString(value.imageSummary)) &&
+    (value.createdAt === undefined || isString(value.createdAt)) &&
+    (value.submittedAt === undefined || isString(value.submittedAt)) &&
+    (value.spoolerJobId === undefined || isFiniteNumber(value.spoolerJobId)) &&
+    (value.statusMessage === undefined || isString(value.statusMessage));
 }
 
 function isPrintPreset(value: unknown): value is PrintPreset {
@@ -554,9 +567,26 @@ export function createPrintApi(
         isPrintJob,
       );
     },
+    listPrintQueue() {
+      return jsonArray("/api/print/queue", isPrintJob);
+    },
     cancelPrintJob(jobId) {
       return json(
         `/api/print/jobs/${requiredSegment(jobId, "Print job ID")}/cancel`,
+        { method: "POST" },
+        isPrintJob,
+      );
+    },
+    pausePrintJob(jobId) {
+      return json(
+        `/api/print/jobs/${requiredSegment(jobId, "Print job ID")}/pause`,
+        { method: "POST" },
+        isPrintJob,
+      );
+    },
+    resumePrintJob(jobId) {
+      return json(
+        `/api/print/jobs/${requiredSegment(jobId, "Print job ID")}/resume`,
         { method: "POST" },
         isPrintJob,
       );

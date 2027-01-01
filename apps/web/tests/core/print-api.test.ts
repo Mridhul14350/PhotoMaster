@@ -90,6 +90,9 @@ test("adds bearer authorization to protected requests", async () => {
     jsonResponse(profile),
     jsonResponse(job),
     jsonResponse(job),
+    jsonResponse([job]),
+    jsonResponse({ ...job, status: "paused", canPause: false, canResume: true }),
+    jsonResponse({ ...job, status: "printing", canPause: true, canResume: false }),
     jsonResponse({ ...job, status: "cancelled" }),
     jsonResponse([{ id: "preset-1", name: "4 × 6", settings }]),
     jsonResponse([{
@@ -125,6 +128,9 @@ test("adds bearer authorization to protected requests", async () => {
   await api.importProfile(profileFile);
   await api.createPrintJob("image-1", settings);
   await api.getPrintJob("job/1");
+  await api.listPrintQueue();
+  await api.pausePrintJob("job/1");
+  await api.resumePrintJob("job/1");
   await api.cancelPrintJob("job/1");
   await api.listPresets();
   await api.listPrintLogs();
@@ -144,6 +150,9 @@ test("adds bearer authorization to protected requests", async () => {
       `${connection.apiBaseUrl}/api/profiles`,
       `${connection.apiBaseUrl}/api/print/jobs`,
       `${connection.apiBaseUrl}/api/print/jobs/job%2F1`,
+      `${connection.apiBaseUrl}/api/print/queue`,
+      `${connection.apiBaseUrl}/api/print/jobs/job%2F1/pause`,
+      `${connection.apiBaseUrl}/api/print/jobs/job%2F1/resume`,
       `${connection.apiBaseUrl}/api/print/jobs/job%2F1/cancel`,
       `${connection.apiBaseUrl}/api/presets`,
       `${connection.apiBaseUrl}/api/logs/prints`,
@@ -176,7 +185,10 @@ test("adds bearer authorization to protected requests", async () => {
   );
   assert.ok(requests[9]?.init?.body instanceof FormData, "profile import stays a local form upload");
   assert.equal(requests[10]?.init?.body instanceof File, false);
-  assert.equal(requests[14]?.init?.method, "GET", "print logs are read from the local API");
+  assert.equal(requests[12]?.init?.method, "GET", "the local queue is read from the Print Agent");
+  assert.equal(requests[13]?.init?.method, "POST", "pausing changes the local Print Agent job");
+  assert.equal(requests[14]?.init?.method, "POST", "resuming changes the local Print Agent job");
+  assert.equal(requests[17]?.init?.method, "GET", "print logs are read from the local API");
 });
 
 test("reports API and local-network failures as recoverable errors", async () => {

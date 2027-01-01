@@ -200,6 +200,18 @@ class FakeJobs:
         self.calls.append(("cancel", job_id))
         return JOB
 
+    def list_queue(self):
+        self.calls.append(("list_queue",))
+        return [JOB]
+
+    def pause(self, job_id):
+        self.calls.append(("pause", job_id))
+        return JOB
+
+    def resume(self, job_id):
+        self.calls.append(("resume", job_id))
+        return JOB
+
 
 class FakeApplication:
     def __init__(self):
@@ -295,6 +307,25 @@ class PrintApiTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(self.application.jobs.settings.copies, 99)
+
+    def test_queue_route_lists_owned_jobs_and_routes_state_controls(self):
+        queue = self.client.get("/api/print/queue", headers=self.headers)
+        paused = self.client.post(
+            f"/api/print/jobs/{JOB.id}/pause",
+            headers=self.headers,
+        )
+        resumed = self.client.post(
+            f"/api/print/jobs/{JOB.id}/resume",
+            headers=self.headers,
+        )
+
+        self.assertEqual(queue.status_code, 200)
+        self.assertEqual(queue.json(), [JOB.to_dict()])
+        self.assertEqual(paused.status_code, 200)
+        self.assertEqual(resumed.status_code, 200)
+        self.assertIn(("list_queue",), self.application.jobs.calls)
+        self.assertIn(("pause", JOB.id), self.application.jobs.calls)
+        self.assertIn(("resume", JOB.id), self.application.jobs.calls)
 
     def test_health_and_image_metadata_routes_never_disclose_local_paths(self):
         health = self.client.get("/api/health", headers=self.headers)

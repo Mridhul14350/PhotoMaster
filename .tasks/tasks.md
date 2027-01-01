@@ -16,4 +16,4 @@ Work on these tasks one at a time, only when explicitly requested. Research firs
 | 10 | Support automatic or manual paper orientation (portrait or landscape). | Complete |
 | 11 | Crop or trim photos to a selected aspect ratio. | Complete |
 | 12 | Allow the number of copies to be set. | Complete |
-| 13 | Add a print queue view with pause, resume, and cancel controls. | Backlog — awaiting go-ahead |
+| 13 | Add a print queue view with pause, resume, and cancel controls. | Complete |
