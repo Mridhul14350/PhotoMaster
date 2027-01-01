@@ -98,6 +98,7 @@ class JobService:
                 photo_height_mm=photo_height_mm,
                 photo_count=len(selected_photos),
                 photos_per_sheet=sheet.photos_per_page,
+                orientation="landscape" if settings.width_mm > settings.height_mm else "portrait",
             )
             settings = replace(settings, width_mm=layout["width_mm"], height_mm=layout["height_mm"])
             if layout["pages"] > 1 and not callable(getattr(self._adapter, "submit_pages", None)):
@@ -271,6 +272,18 @@ class JobService:
                             )
                         pages = [page]
                     else:
+                        photo_width_mm, photo_height_mm = preview.get_photo_size(sheet.photo_size_id)
+                        layout = preview.calculate_n_up_layout(
+                            paper_width_mm=settings.width_mm,
+                            paper_height_mm=settings.height_mm,
+                            paper_size_id=settings.paper_size_id,
+                            photo_width_mm=photo_width_mm,
+                            photo_height_mm=photo_height_mm,
+                            photo_count=len(photos),
+                            photos_per_sheet=sheet.photos_per_page,
+                            orientation="landscape" if settings.width_mm > settings.height_mm else "portrait",
+                        )
+                        preview.validate_n_up_render_bounds(layout, dpi)
                         sources = []
                         try:
                             for image_path, photo in zip(image_paths, photos):
@@ -279,16 +292,6 @@ class JobService:
                                 if photo.crop is not None:
                                     source = source.crop(preview.validate_crop(photo.crop, source.size))
                                 sources.append(source)
-                            photo_width_mm, photo_height_mm = preview.get_photo_size(sheet.photo_size_id)
-                            layout = preview.calculate_n_up_layout(
-                                paper_width_mm=settings.width_mm,
-                                paper_height_mm=settings.height_mm,
-                                paper_size_id=settings.paper_size_id,
-                                photo_width_mm=photo_width_mm,
-                                photo_height_mm=photo_height_mm,
-                                photo_count=len(sources),
-                                photos_per_sheet=sheet.photos_per_page,
-                            )
                             pages = preview.compose_n_up_pages(sources, settings, dpi, layout, sheet)
                         finally:
                             for source in sources:

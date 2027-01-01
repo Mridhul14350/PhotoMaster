@@ -4,6 +4,7 @@ import io
 import json
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 from unittest.mock import patch
 
@@ -388,6 +389,85 @@ class NUpLayoutTests(unittest.TestCase):
         self.assertEqual(len(result.preview_pages), 2)
         self.assertEqual(result.layout["pageCount"], 2)
         self.assertTrue(all(page.startswith("data:image/png;base64,") for page in result.preview_pages))
+
+    def test_n_up_preview_honors_explicit_paper_orientation(self):
+        from photomaster_print.models import PrintPhoto, SheetLayout
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "photo.png"
+            Image.new("RGB", (30, 40), "blue").save(path)
+            store = ImageStore()
+            photo = PrintPhoto(store.open_image(path).id)
+            result = PreviewRenderer(store).render_sheet(
+                [photo],
+                _settings(101.6, 152.4),
+                False,
+                SheetLayout("35x45", 1),
+            )
+
+        self.assertEqual(result.layout["orientation"], "portrait")
+        self.assertEqual((result.layout["widthMm"], result.layout["heightMm"]), (101.6, 152.4))
+
+    def test_n_up_render_rejects_oversized_page_and_total_batch_before_allocation(self):
+        from photomaster_print.errors import AgentError
+        from photomaster_print.imaging.preview import calculate_n_up_layout, compose_n_up_pages
+        from photomaster_print.models import SheetLayout
+
+        sources = [Image.new("RGB", (1, 1), "blue") for _ in range(100)]
+        layout = calculate_n_up_layout(
+            paper_width_mm=101.6,
+            paper_height_mm=152.4,
+            paper_size_id="4x6",
+            photo_width_mm=35,
+            photo_height_mm=45,
+            photo_count=100,
+            photos_per_sheet=1,
+            orientation="portrait",
+        )
+        original_new = Image.new
+        with mock.patch.object(
+            Image,
+            "new",
+            side_effect=lambda *args, **kwargs: original_new("RGB", (1, 1), "white"),
+        ) as allocate:
+            with self.assertRaises(AgentError) as batch_error:
+                compose_n_up_pages(
+                    sources,
+                    _settings(101.6, 152.4),
+                    (300, 300),
+                    layout,
+                    SheetLayout("35x45", 1),
+                )
+            allocate.assert_not_called()
+        self.assertEqual(batch_error.exception.code, "PRINT_LAYOUT_TOO_LARGE")
+
+        single_page_layout = calculate_n_up_layout(
+            paper_width_mm=101.6,
+            paper_height_mm=152.4,
+            paper_size_id="4x6",
+            photo_width_mm=35,
+            photo_height_mm=45,
+            photo_count=1,
+            photos_per_sheet=1,
+            orientation="portrait",
+        )
+        with mock.patch.object(
+            Image,
+            "new",
+            side_effect=lambda *args, **kwargs: original_new("RGB", (1, 1), "white"),
+        ) as allocate:
+            with self.assertRaises(AgentError) as page_error:
+                compose_n_up_pages(
+                    sources[:1],
+                    _settings(101.6, 152.4),
+                    (5000, 5000),
+                    single_page_layout,
+                    SheetLayout("35x45", 1),
+                )
+            allocate.assert_not_called()
+        self.assertEqual(page_error.exception.code, "PRINT_LAYOUT_TOO_LARGE")
+        for source in sources:
+            source.close()
 
 
 if __name__ == "__main__":

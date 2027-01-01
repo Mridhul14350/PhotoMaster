@@ -198,6 +198,7 @@ class JobServiceTests(unittest.TestCase):
             photo_height_mm=45,
             photo_count=3,
             photos_per_sheet=1,
+            orientation="portrait",
         )
         first = layout["placements"][0]
         sample = (
@@ -208,6 +209,36 @@ class JobServiceTests(unittest.TestCase):
             [page.getpixel(sample) for page in self.adapter.submitted_pages],
             [(255, 0, 0), (0, 128, 0), (0, 0, 255)],
         )
+
+    def test_n_up_job_honors_explicit_paper_orientation(self):
+        self.adapter.submission_release.set()
+        queued = self.service.create(
+            self.image_id,
+            SETTINGS,
+            photos=[PrintPhoto(self.image_id)],
+            sheet=SheetLayout("35x45", 1),
+        )
+
+        completed = self.wait_for_status(queued.id, PrintJobStatus.COMPLETED)
+
+        self.assertEqual(completed.status, PrintJobStatus.COMPLETED)
+        self.assertEqual(self.adapter.submitted[0][1].width_mm, SETTINGS.width_mm)
+        self.assertEqual(self.adapter.submitted[0][1].height_mm, SETTINGS.height_mm)
+
+    def test_n_up_job_rejects_batches_over_render_pixel_budget(self):
+        self.adapter.submit_pages = lambda *args: self.fail("oversized batch reached the adapter")
+        queued = self.service.create(
+            self.image_id,
+            SETTINGS,
+            photos=[PrintPhoto(self.image_id) for _ in range(100)],
+            sheet=SheetLayout("35x45", 1),
+        )
+
+        failed = self.wait_for_status(queued.id, PrintJobStatus.FAILED)
+
+        self.assertEqual(failed.status, PrintJobStatus.FAILED)
+        self.assertIn("supported render size", failed.error_message)
+        self.assertEqual(self.adapter.submitted, [])
 
     def test_invalid_settings_never_reach_the_print_adapter(self):
         invalid = replace(SETTINGS, paper_size_id="unknown")

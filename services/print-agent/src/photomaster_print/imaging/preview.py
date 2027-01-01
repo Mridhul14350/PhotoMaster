@@ -226,7 +226,9 @@ class PreviewRenderer:
                 photo_height_mm=size[1],
                 photo_count=len(photos),
                 photos_per_sheet=sheet.photos_per_page,
+                orientation="landscape" if settings.width_mm > settings.height_mm else "portrait",
             )
+            validate_n_up_render_bounds(layout, dpi)
             dpi = (dpi[0], dpi[1])
         rendered_pages = []
         try:
@@ -331,8 +333,7 @@ def compose_n_up_pages(
     layout: dict,
     sheet: SheetLayout,
 ) -> list[Image.Image]:
-    page_width = max(1, round(layout["width_mm"] / _MM_PER_INCH * dpi[0]))
-    page_height = max(1, round(layout["height_mm"] / _MM_PER_INCH * dpi[1]))
+    page_width, page_height = validate_n_up_render_bounds(layout, dpi)
     photo_width, photo_height = get_photo_size(sheet.photo_size_id)
     width_px = max(1, round(photo_width / _MM_PER_INCH * dpi[0]))
     height_px = max(1, round(photo_height / _MM_PER_INCH * dpi[1]))
@@ -407,6 +408,44 @@ def compose_n_up_pages(
     for page in pages:
         page.info["ppi"] = ppi
     return pages
+
+
+def validate_n_up_render_bounds(layout: dict, dpi: tuple[int, int]) -> tuple[int, int]:
+    try:
+        width_px = float(layout["width_mm"]) / _MM_PER_INCH * float(dpi[0])
+        height_px = float(layout["height_mm"]) / _MM_PER_INCH * float(dpi[1])
+        page_count = layout["pages"]
+    except (KeyError, IndexError, TypeError, ValueError, OverflowError) as error:
+        raise AgentError("INVALID_PRINT_SETTINGS", "The print page settings are invalid.", 400) from error
+    if (
+        not math.isfinite(width_px)
+        or not math.isfinite(height_px)
+        or width_px <= 0
+        or height_px <= 0
+        or isinstance(page_count, bool)
+        or not isinstance(page_count, int)
+        or page_count < 1
+    ):
+        raise AgentError("INVALID_PRINT_SETTINGS", "The print page settings are invalid.", 400)
+    if width_px > _MAX_LAYOUT_EDGE or height_px > _MAX_LAYOUT_EDGE:
+        raise AgentError(
+            "PRINT_LAYOUT_TOO_LARGE",
+            "The selected paper layout exceeds the supported render size.",
+            413,
+        )
+    page_width, page_height = max(1, round(width_px)), max(1, round(height_px))
+    page_pixels = page_width * page_height
+    if (
+        max(page_width, page_height) > _MAX_LAYOUT_EDGE
+        or page_pixels > _MAX_LAYOUT_PIXELS
+        or page_pixels * page_count > _MAX_LAYOUT_PIXELS
+    ):
+        raise AgentError(
+            "PRINT_LAYOUT_TOO_LARGE",
+            "The selected paper layout exceeds the supported render size.",
+            413,
+        )
+    return page_width, page_height
 
 
 def validate_crop(crop: CropRect, image_size: tuple[int, int]) -> tuple[float, float, float, float]:
