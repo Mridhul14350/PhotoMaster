@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
+import photomaster_print.imaging.preview as preview_module
 from photomaster_print.errors import AgentError
 from photomaster_print.images import ImageStore
 from photomaster_print.imaging.preview import PreviewRenderer, compose_print_page
@@ -42,6 +43,41 @@ def _settings(width_mm=100, height_mm=150, fit_mode=FitMode.FIT):
 
 
 class PrintPageCompositionTests(unittest.TestCase):
+    def test_aspect_ratio_crop_remains_inside_source(self):
+        source = Image.new("RGB", (400, 300), "blue")
+        starting_crop = CropRect(100, 50, 300, 200)
+        ratios = (1, 3 / 2, 4 / 3, 5 / 7, 16 / 9)
+
+        for ratio in ratios:
+            with self.subTest(ratio=ratio):
+                crop = preview_module.fit_crop_to_aspect_ratio(
+                    starting_crop,
+                    source.size,
+                    ratio,
+                )
+                self.assertGreaterEqual(crop.x, starting_crop.x)
+                self.assertGreaterEqual(crop.y, starting_crop.y)
+                self.assertLessEqual(crop.x + crop.width, starting_crop.x + starting_crop.width)
+                self.assertLessEqual(crop.y + crop.height, starting_crop.y + starting_crop.height)
+                self.assertAlmostEqual(crop.width / crop.height, ratio)
+
+        square_crop = preview_module.fit_crop_to_aspect_ratio(
+            starting_crop,
+            source.size,
+            1,
+        )
+        page = compose_print_page(
+            source,
+            _settings(),
+            (25.4, 25.4),
+            square_crop,
+        )
+        self.assertLess(page.info["ppi"], 240)
+
+        with self.assertRaises(AgentError) as raised:
+            preview_module.fit_crop_to_aspect_ratio(starting_crop, source.size, 0)
+        self.assertEqual(raised.exception.code, "INVALID_CROP")
+
     def test_auto_orientation_uses_best_fit_and_manual_modes_override_it(self):
         automatic = replace(_settings(), orientation_mode=OrientationMode.AUTO)
 
@@ -379,6 +415,18 @@ class PreviewRendererTests(unittest.TestCase):
             self.renderer.render(self.image_id, settings, True).settings_revision,
         )
         self.assertTrue(all(revision != result.settings_revision for revision in revisions))
+
+    def test_preview_revision_includes_the_selected_crop_aspect_ratio(self):
+        settings = _settings()
+        original = self.renderer.render(self.image_id, settings, False)
+        ratio_locked = self.renderer.render(
+            self.image_id,
+            settings,
+            False,
+            crop_aspect_ratio=1,
+        )
+
+        self.assertNotEqual(original.settings_revision, ratio_locked.settings_revision)
 
     def test_preview_serialization_does_not_expose_source_path_or_source_bytes(self):
         result = self.renderer.render(self.image_id, _settings(), False)

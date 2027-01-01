@@ -33,22 +33,61 @@ import "./print.css";
 type ConnectionState = "disconnected" | "connecting" | "connected" | "error";
 type PaperOrientation = "portrait" | "landscape";
 type OrientationMode = "auto" | PaperOrientation;
+type CropRatioMode = "original" | "1:1" | "3:2" | "4:3" | "5:7" | "custom";
 const ZERO_MARGINS: PageMargins = { topMm: 0, rightMm: 0, bottomMm: 0, leftMm: 0 };
 type BatchPhoto = {
   id: number;
   file: File;
   image: ImageMetadata | null;
   crop: CropRect | null;
+  cropRatioMode: CropRatioMode;
+  customRatio: string;
   status: "pending" | "uploading" | "ready" | "queued" | "printing" | "completed" | "failed";
   error: string;
 };
 
+const cropAspectRatio = (photo: BatchPhoto): number | null => {
+  if (!photo.image) return null;
+  const ratio = photo.cropRatioMode === "original"
+    ? photo.image.widthPx / photo.image.heightPx
+    : photo.cropRatioMode === "1:1"
+      ? 1
+      : photo.cropRatioMode === "3:2"
+        ? 3 / 2
+        : photo.cropRatioMode === "4:3"
+          ? 4 / 3
+          : photo.cropRatioMode === "5:7"
+            ? 5 / 7
+            : Number(photo.customRatio);
+  return Number.isFinite(ratio) && ratio > 0 ? ratio : null;
+};
+const fitCropToAspectRatio = (
+  crop: CropRect,
+  source: ImageMetadata,
+  ratio: number,
+): CropRect => {
+  let width = crop.width;
+  let height = crop.height;
+  if (width / height > ratio) width = height * ratio;
+  else height = width / ratio;
+  const x = crop.x + (crop.width - width) / 2;
+  const y = crop.y + (crop.height - height) / 2;
+  return {
+    x: Math.max(0, Math.min(source.widthPx - width, x)),
+    y: Math.max(0, Math.min(source.heightPx - height, y)),
+    width,
+    height,
+  };
+};
 const previewKey = (
   imageId: string,
   settings: PrintSettings,
   softProof: boolean,
   crop: CropRect | null,
-) => JSON.stringify({ imageId, settings, softProof, crop });
+  cropAspectRatio: number | null,
+  cropRatioMode: CropRatioMode | null,
+  customRatio: string | null,
+) => JSON.stringify({ imageId, settings, softProof, crop, cropAspectRatio, cropRatioMode, customRatio });
 const capabilityContextKey = (settings: PrintSettings) =>
   JSON.stringify([settings.printerName, settings.paperSizeId, settings.mediaTypeId]);
 const hasSupportedBorderlessSelection = (
@@ -197,10 +236,15 @@ export function PrintStudio() {
   const batchBusyRef = useRef(false);
   const activePhoto = photos.find((photo) => photo.image?.id === image?.id);
   const activeCrop = activePhoto?.crop ?? null;
-  const sheetPhotos: PrintPhoto[] = photos.map((photo) => ({
-    imageId: photo.image?.id ?? "",
-    crop: photo.crop,
-  }));
+  const activeCropAspectRatio = activePhoto ? cropAspectRatio(activePhoto) : null;
+  const sheetPhotos: PrintPhoto[] = photos.map((photo) => {
+    const ratio = cropAspectRatio(photo);
+    return {
+      imageId: photo.image?.id ?? "",
+      crop: photo.crop,
+      ...(ratio === null ? {} : { cropAspectRatio: ratio }),
+    };
+  });
   const sheetSelection: SheetLayout | null = photoSizeId
     ? { photoSizeId, photosPerPage: photosPerPage ? Number(photosPerPage) : null }
     : null;
@@ -209,6 +253,7 @@ export function PrintStudio() {
     photos.every((photo) =>
       photo.image &&
       photo.crop &&
+      cropAspectRatio(photo) !== null &&
       photo.status !== "uploading" &&
       photo.status !== "pending" &&
       photo.status !== "queued" &&
@@ -379,6 +424,12 @@ export function PrintStudio() {
 
   useEffect(() => {
     if (!api || !image || !settings) return;
+    if (outputMode === "single" && activePhoto && activeCropAspectRatio === null) {
+      setPreview(null);
+      setPreviewSettingsKey("");
+      setPreviewPending(false);
+      return;
+    }
     if (outputMode === "n-up" && (!sheetSelection || !sheetReady)) {
       setPreview(null);
       setPreviewSettingsKey("");
@@ -388,12 +439,26 @@ export function PrintStudio() {
     let active = true;
     const signature = outputMode === "n-up"
       ? currentSheetPreviewKey
-      : previewKey(image.id, settings, softProof, activeCrop);
+      : previewKey(
+          image.id,
+          settings,
+          softProof,
+          activeCrop,
+          activeCropAspectRatio,
+          activePhoto?.cropRatioMode ?? null,
+          activePhoto?.customRatio ?? null,
+        );
     setPreviewPending(true);
     setPreviewError("");
     const rendering = outputMode === "n-up"
       ? api.renderSheetPreview(image.id, settings, softProof, sheetPhotos, sheetSelection!)
-      : api.renderPreview(image.id, settings, softProof, activeCrop ?? undefined);
+      : api.renderPreview(
+          image.id,
+          settings,
+          softProof,
+          activeCrop ?? undefined,
+          activeCropAspectRatio ?? undefined,
+        );
     void rendering
       .then((result) => {
         if (!active) return;
@@ -417,6 +482,9 @@ export function PrintStudio() {
     settings,
     softProof,
     activeCrop,
+    activeCropAspectRatio,
+    activePhoto?.cropRatioMode,
+    activePhoto?.customRatio,
     outputMode,
     sheetSelection?.photoSizeId,
     sheetSelection?.photosPerPage,
@@ -550,6 +618,8 @@ export function PrintStudio() {
       file,
       image: null,
       crop: null,
+      cropRatioMode: "original",
+      customRatio: "1",
       status: "pending",
       error: "",
     }));
@@ -758,7 +828,15 @@ export function PrintStudio() {
     previewSettingsKey === (
       outputMode === "n-up"
         ? currentSheetPreviewKey
-        : previewKey(image?.id ?? "", settings, softProof, activeCrop)
+        : previewKey(
+            image?.id ?? "",
+            settings,
+            softProof,
+            activeCrop,
+            activeCropAspectRatio,
+            activePhoto?.cropRatioMode ?? null,
+            activePhoto?.customRatio ?? null,
+          )
     );
   const capabilitiesMatchSettings = !!(
     settings &&
@@ -805,6 +883,9 @@ export function PrintStudio() {
       !!currentColorMode &&
       currentColorMode.modes.some((mode) => mode.id === settings.colorModeId)
     );
+  const readyCropRatiosValid = photos
+    .filter((photo) => photo.status === "ready")
+    .every((photo) => cropAspectRatio(photo) !== null);
   const canPrint =
     connection === "connected" &&
     !!api &&
@@ -822,6 +903,7 @@ export function PrintStudio() {
     highSpeedReady &&
     colorModeReady &&
     !batchBusy &&
+    readyCropRatiosValid &&
     (outputMode === "n-up"
       ? sheetReady && !!sheetSelection
       : photos.some((photo) => photo.status === "ready")) &&
@@ -842,12 +924,52 @@ export function PrintStudio() {
     y: Math.max(0, Math.min(source.heightPx - crop.height, crop.y + dy)),
   }));
   const resizeCrop = (factor: number) => changeCrop((crop, source) => {
-    const width = Math.max(1, Math.min(source.widthPx, crop.width * factor));
-    const height = Math.max(1, Math.min(source.heightPx, crop.height * factor));
+    const ratio = activePhoto ? cropAspectRatio(activePhoto) : null;
+    if (ratio === null) return crop;
+    let width = crop.width * factor;
+    let height = width / ratio;
+    const scale = Math.min(1, source.widthPx / width, source.heightPx / height);
+    width *= scale;
+    height *= scale;
     const x = Math.max(0, Math.min(source.widthPx - width, crop.x + (crop.width - width) / 2));
     const y = Math.max(0, Math.min(source.heightPx - height, crop.y + (crop.height - height) / 2));
     return { x, y, width, height };
   });
+  const setCropRatioMode = (mode: CropRatioMode) => {
+    if (!activePhoto?.image || !activePhoto.crop || batchBusyRef.current) return;
+    const ratio = cropAspectRatio({ ...activePhoto, cropRatioMode: mode });
+    setPhotos((current) => current.map((photo) =>
+      photo.id === activePhoto.id
+        ? {
+            ...photo,
+            cropRatioMode: mode,
+            crop: ratio === null
+              ? photo.crop
+              : fitCropToAspectRatio(activePhoto.crop!, activePhoto.image!, ratio),
+          }
+        : photo
+    ));
+  };
+  const setCustomCropRatio = (value: string) => {
+    if (!activePhoto?.image || !activePhoto.crop || batchBusyRef.current) return;
+    const ratio = cropAspectRatio({
+      ...activePhoto,
+      cropRatioMode: "custom",
+      customRatio: value,
+    });
+    setPhotos((current) => current.map((photo) =>
+      photo.id === activePhoto.id
+        ? {
+            ...photo,
+            cropRatioMode: "custom",
+            customRatio: value,
+            crop: ratio === null
+              ? photo.crop
+              : fitCropToAspectRatio(activePhoto.crop!, activePhoto.image!, ratio),
+          }
+        : photo
+    ));
+  };
 
   const runBatch = async (photoIds: number[]) => {
     if (!api || !settings || !image || !currentPreview || batchBusyRef.current) return;
@@ -878,7 +1000,12 @@ export function PrintStudio() {
               item.id === id ? { ...item, status: "queued", error: "" } : item
             ));
           }
-          const created = await api.createPrintJob(photo.image!.id, settings, photo.crop ?? undefined);
+          const created = await api.createPrintJob(
+            photo.image!.id,
+            settings,
+            photo.crop ?? undefined,
+            cropAspectRatio(photo) ?? undefined,
+          );
           setJob(created);
           let latest = created;
           while (latest.status === "queued" || latest.status === "printing") {
@@ -924,7 +1051,7 @@ export function PrintStudio() {
     try {
       const created = await api.createSheetPrintJob(
         settings,
-        photos.map((photo) => ({ imageId: photo.image!.id, crop: photo.crop })),
+        sheetPhotos,
         sheetSelection,
       );
       setJob(created);
@@ -1292,6 +1419,39 @@ export function PrintStudio() {
                 Oriented source pixels: x {activeCrop.x.toFixed(1)}, y {activeCrop.y.toFixed(1)},
                 {" "}width {activeCrop.width.toFixed(1)}, height {activeCrop.height.toFixed(1)}
               </p>
+              <label className="print-field">
+                <span>Crop aspect ratio</span>
+                <select
+                  aria-label="Crop aspect ratio"
+                  value={activePhoto.cropRatioMode}
+                  onChange={(event) => setCropRatioMode(event.target.value as CropRatioMode)}
+                  disabled={batchBusy}
+                >
+                  <option value="original">Original</option>
+                  <option value="1:1">1:1</option>
+                  <option value="3:2">3:2</option>
+                  <option value="4:3">4:3</option>
+                  <option value="5:7">5:7</option>
+                  <option value="custom">Custom</option>
+                </select>
+              </label>
+              {activePhoto.cropRatioMode === "custom" && (
+                <label className="print-field">
+                  <span>Custom width-to-height ratio</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={activePhoto.customRatio}
+                    onChange={(event) => setCustomCropRatio(event.target.value)}
+                    aria-label="Custom ratio"
+                    disabled={batchBusy}
+                  />
+                </label>
+              )}
+              {activeCropAspectRatio === null && activePhoto.cropRatioMode === "custom" && (
+                <p className="print-warning" role="alert">Enter a positive custom crop ratio.</p>
+              )}
               <div role="group" aria-label="Move crop">
                 <button type="button" className="secondary small-button" onClick={() => moveCrop(0, -20)} disabled={batchBusy}>Move crop up</button>
                 <button type="button" className="secondary small-button" onClick={() => moveCrop(-20, 0)} disabled={batchBusy}>Move crop left</button>
@@ -1805,7 +1965,9 @@ export function PrintStudio() {
                 ? "Choose a photo after connecting to enable printing."
                 : previewPending || !currentPreview
                   ? "Wait for a current preview before printing."
-                  : "Connect the agent and complete the required print settings first."}
+                  : !readyCropRatiosValid
+                    ? "Enter a positive crop aspect ratio for each ready photo."
+                    : "Connect the agent and complete the required print settings first."}
             </p>
           )}
           {job && (

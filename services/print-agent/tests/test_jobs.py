@@ -4,12 +4,13 @@ import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image
 
 from photomaster_print.errors import AgentError
 from photomaster_print.images import ImageStore
-from photomaster_print.imaging.preview import calculate_n_up_layout
+from photomaster_print.imaging.preview import calculate_n_up_layout, compose_print_page
 from photomaster_print.models import (
     ColorOwner,
     ColorModeCapability,
@@ -250,6 +251,26 @@ class JobServiceTests(unittest.TestCase):
         self.assertEqual((submitted_settings.width_mm, submitted_settings.height_mm), (152.4, 101.6))
         self.assertIs(submitted_settings.orientation_mode, OrientationMode.LANDSCAPE)
         self.assertEqual(submitted_page.size, (1524, 1016))
+
+    def test_single_photo_job_applies_the_selected_crop_aspect_ratio(self):
+        with patch(
+            "photomaster_print.imaging.preview.compose_print_page",
+            wraps=compose_print_page,
+        ) as composer:
+            queued = self.service.create(
+                self.image_id,
+                SETTINGS,
+                crop_aspect_ratio=1,
+            )
+            completed = self.wait_for_status(queued.id, PrintJobStatus.COMPLETED)
+
+        self.assertEqual(completed.status, PrintJobStatus.COMPLETED)
+        effective_crop = composer.call_args.args[3]
+        self.assertAlmostEqual(effective_crop.width / effective_crop.height, 1)
+        self.assertGreaterEqual(effective_crop.x, 0)
+        self.assertGreaterEqual(effective_crop.y, 0)
+        self.assertLessEqual(effective_crop.x + effective_crop.width, 20)
+        self.assertLessEqual(effective_crop.y + effective_crop.height, 30)
 
     def test_n_up_job_rejects_batches_over_render_pixel_budget(self):
         self.adapter.submit_pages = lambda *args: self.fail("oversized batch reached the adapter")

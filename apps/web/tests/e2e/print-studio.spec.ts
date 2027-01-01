@@ -815,6 +815,45 @@ test("crop state is independent per photo and the preview crop is submitted", as
   ]);
 });
 
+test("aspect ratio locks remain independent per photo and custom crops stay contained", async ({ page }) => {
+  const requests = await fakeLoopback(page);
+  await page.goto("/print-studio/");
+  await connectWithConfiguredAgent(page);
+  await choosePhotos(page, [
+    { name: "first.jpg", mimeType: "image/jpeg", buffer: Buffer.from("first photo") },
+    { name: "second.jpg", mimeType: "image/jpeg", buffer: Buffer.from("second photo") },
+  ]);
+  await expect(page.locator(".print-batch-status")).toHaveText(["ready", "ready"]);
+
+  const rows = page.locator(".print-batch li");
+  const ratio = page.getByLabel("Crop aspect ratio");
+  await expect(ratio).toHaveValue("original");
+  await ratio.selectOption("1:1");
+  await expect(page.getByText(/width 1200\.0, height 1200\.0/)).toBeVisible();
+  await ratio.selectOption("custom");
+  await page.getByLabel("Custom ratio").fill("1.7778");
+  await expect.poll(async () => {
+    const text = await page.locator(".print-crop-controls p").textContent();
+    const width = Number(text?.match(/width ([\d.]+)/)?.[1]);
+    const height = Number(text?.match(/height ([\d.]+)/)?.[1]);
+    return width / height;
+  }).toBeCloseTo(1.7778, 3);
+
+  await rows.nth(1).locator(".print-batch-photo").click();
+  await expect(ratio).toHaveValue("original");
+  await ratio.selectOption("5:7");
+  await rows.nth(0).locator(".print-batch-photo").click();
+  await expect(ratio).toHaveValue("custom");
+
+  const previewRequests = requests.filter((request) => request.url.endsWith("/preview"));
+  const latest = JSON.parse(previewRequests.at(-1)?.body ?? "{}");
+  expect(latest.cropAspectRatio).toBeCloseTo(1.7778, 3);
+  expect(latest.crop.x).toBeGreaterThanOrEqual(0);
+  expect(latest.crop.y).toBeGreaterThanOrEqual(0);
+  expect(latest.crop.x + latest.crop.width).toBeLessThanOrEqual(1200);
+  expect(latest.crop.y + latest.crop.height).toBeLessThanOrEqual(1800);
+});
+
 test("N-up uses an explicit existing size and submits the ordered preview crops across pages", async ({ page }) => {
   const requests = await fakeLoopback(page);
   await page.goto("/print-studio/");
@@ -1024,6 +1063,7 @@ test("print readiness requires a current preview and supported settings", async 
     settings: expect.objectContaining({ fitMode: "fit", paperSizeId: "4x6" }),
     softProof: true,
     crop: { x: 0, y: 0, width: 1200, height: 1800 },
+    cropAspectRatio: 1200 / 1800,
   });
   await expect(page.getByText(/below the 240 PPI guideline/i)).toBeVisible();
   await expect(page.getByRole("checkbox", { name: /borderless/i })).toBeDisabled();
@@ -1050,11 +1090,13 @@ test("print readiness requires a current preview and supported settings", async 
     settings: expect.objectContaining({ fitMode: "fill", paperSizeId: "4x6" }),
     softProof: true,
     crop: { x: 0, y: 0, width: 1200, height: 1800 },
+    cropAspectRatio: 1200 / 1800,
   });
   expect(previewPayloads[2]).toEqual({
     settings: expect.objectContaining({ fitMode: "fill", paperSizeId: "4x6" }),
     softProof: false,
     crop: { x: 0, y: 0, width: 1200, height: 1800 },
+    cropAspectRatio: 1200 / 1800,
   });
 });
 

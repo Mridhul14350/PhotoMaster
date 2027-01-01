@@ -16,7 +16,11 @@ export type ImageMetadata = {
 };
 
 export type CropRect = { x: number; y: number; width: number; height: number };
-export type PrintPhoto = { imageId: string; crop: CropRect | null };
+export type PrintPhoto = {
+  imageId: string;
+  crop: CropRect | null;
+  cropAspectRatio?: number | null;
+};
 export type SheetLayout = { photoSizeId: string; photosPerPage: number | null };
 export type PhotoSize = { id: string; label: string; widthMm: number; heightMm: number };
 export type PageMargins = {

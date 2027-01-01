@@ -65,6 +65,7 @@ class JobService:
         crop: CropRect | None = None,
         photos: list[PrintPhoto] | None = None,
         sheet: SheetLayout | None = None,
+        crop_aspect_ratio: float | None = None,
     ) -> PrintJob:
         with self._lock:
             if self._shutting_down:
@@ -82,18 +83,39 @@ class JobService:
                         409,
                     )
 
-        selected_photos = photos or [PrintPhoto(image_id, crop)]
+        selected_photos = list(photos) if photos else [
+            PrintPhoto(image_id, crop, crop_aspect_ratio)
+        ]
         if sheet is not None and not photos:
             raise AgentError("INVALID_SHEET_LAYOUT", "Select photos for the sheet.", 400)
         image_paths = []
         file_names = []
-        for photo in selected_photos:
+        for index, photo in enumerate(selected_photos):
             metadata = self._image_store.get_metadata(photo.image_id)
-            if photo.crop is not None:
-                preview.validate_crop(photo.crop, (metadata.width_px, metadata.height_px))
-            image_paths.append(self._image_store.get_local_path(photo.image_id))
+            image_path = self._image_store.get_local_path(photo.image_id)
+            with Image.open(image_path) as source:
+                image_size = ImageOps.exif_transpose(source).size
+            effective_crop = (
+                preview.fit_crop_to_aspect_ratio(
+                    photo.crop,
+                    image_size,
+                    photo.crop_aspect_ratio,
+                )
+                if photo.crop_aspect_ratio is not None
+                else photo.crop
+            )
+            if effective_crop is not None:
+                preview.validate_crop(effective_crop, image_size)
+            selected_photos[index] = PrintPhoto(
+                photo.image_id,
+                effective_crop,
+                photo.crop_aspect_ratio,
+            )
+            image_paths.append(image_path)
             file_names.append(metadata.file_name)
 
+        if sheet is None:
+            crop = selected_photos[0].crop
         if sheet is not None:
             settings, layout = preview.resolve_sheet_settings(settings, sheet, len(selected_photos))
             if layout["pages"] > 1 and not callable(getattr(self._adapter, "submit_pages", None)):
@@ -107,7 +129,7 @@ class JobService:
                 settings = preview.resolve_orientation_settings(
                     ImageOps.exif_transpose(source).size,
                     settings,
-                    crop,
+                    selected_photos[0].crop,
                 )
         paper_name = self._validate_settings(settings)
         job_id = uuid.uuid4().hex

@@ -88,6 +88,7 @@ class CropRect(JsonModel):
 class PrintPhoto(JsonModel):
     image_id: str
     crop: CropRect | None = None
+    crop_aspect_ratio: float | None = None
 
 
 @dataclass(frozen=True)

@@ -55,6 +55,7 @@ export interface PrintApi {
     settings: PrintSettings,
     softProof: boolean,
     crop?: CropRect,
+    cropAspectRatio?: number,
   ): Promise<PreviewResult>;
   listPhotoSizes(): Promise<PhotoSize[]>;
   renderSheetPreview(
@@ -74,7 +75,12 @@ export interface PrintApi {
   savePrinterSettings(printerName: string, settings: PrintSettings): Promise<void>;
   listProfiles(): Promise<Profile[]>;
   importProfile(file: File): Promise<Profile>;
-  createPrintJob(imageId: string, settings: PrintSettings, crop?: CropRect): Promise<PrintJob>;
+  createPrintJob(
+    imageId: string,
+    settings: PrintSettings,
+    crop?: CropRect,
+    cropAspectRatio?: number,
+  ): Promise<PrintJob>;
   createSheetPrintJob(
     settings: PrintSettings,
     photos: PrintPhoto[],
@@ -454,10 +460,18 @@ export function createPrintApi(
       return getImageMetadata(uploaded.id);
     },
     getImageMetadata,
-    renderPreview(imageId, settings, softProof, crop) {
+    renderPreview(imageId, settings, softProof, crop, cropAspectRatio) {
       return json(
         `/api/images/${requiredSegment(imageId, "Image ID")}/preview`,
-        { method: "POST", body: JSON.stringify({ settings, softProof, ...(crop ? { crop } : {}) }) },
+        {
+          method: "POST",
+          body: JSON.stringify({
+            settings,
+            softProof,
+            ...(crop ? { crop } : {}),
+            ...(cropAspectRatio === undefined ? {} : { cropAspectRatio }),
+          }),
+        },
         isPreviewResult,
       );
     },
@@ -511,12 +525,17 @@ export function createPrintApi(
       body.set("file", file);
       return json("/api/profiles", { method: "POST", body }, isProfile);
     },
-    createPrintJob(imageId, printSettings, crop) {
+    createPrintJob(imageId, printSettings, crop, cropAspectRatio) {
       return json(
         "/api/print/jobs",
         {
           method: "POST",
-          body: JSON.stringify({ imageId, settings: printSettings, ...(crop ? { crop } : {}) }),
+          body: JSON.stringify({
+            imageId,
+            settings: printSettings,
+            ...(crop ? { crop } : {}),
+            ...(cropAspectRatio === undefined ? {} : { cropAspectRatio }),
+          }),
         },
         isPrintJob,
       );

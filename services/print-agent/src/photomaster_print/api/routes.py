@@ -206,18 +206,39 @@ def _parse_crop(value: Any) -> CropRect | None:
     return CropRect(*(float(number) for number in numbers))
 
 
+def _parse_crop_aspect_ratio(value: Any) -> float | None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise AgentError("INVALID_CROP", "The crop aspect ratio must be a positive number.", 400)
+    return float(value)
+
+
 def _parse_photos(value: Any) -> list[PrintPhoto]:
     if not isinstance(value, list) or not value or len(value) > 100:
         raise AgentError("INVALID_BATCH", "Select between 1 and 100 photos.", 400)
     photos = []
     for item in value:
         payload = _object(item, "The photo batch is invalid.")
-        if set(payload) not in ({"imageId"}, {"imageId", "crop"}):
+        if set(payload) not in (
+            {"imageId"},
+            {"imageId", "crop"},
+            {"imageId", "cropAspectRatio"},
+            {"imageId", "crop", "cropAspectRatio"},
+        ):
             raise AgentError("INVALID_BATCH", "The photo batch is invalid.", 400)
         image_id = payload["imageId"]
         if not isinstance(image_id, str) or not image_id:
             raise AgentError("INVALID_BATCH", "The photo batch is invalid.", 400)
-        photos.append(PrintPhoto(image_id, _parse_crop(payload.get("crop"))))
+        ratio = (
+            _parse_crop_aspect_ratio(payload["cropAspectRatio"])
+            if "cropAspectRatio" in payload
+            else None
+        )
+        photos.append(PrintPhoto(image_id, _parse_crop(payload.get("crop")), ratio))
     return photos
 
 
@@ -359,25 +380,37 @@ def create_router(application: AgentApplication) -> APIRouter:
             )
             return result.to_dict()
         if (
-            set(payload) not in ({"settings", "softProof"}, {"settings", "softProof", "crop"})
+            set(payload) not in (
+                {"settings", "softProof"},
+                {"settings", "softProof", "crop"},
+                {"settings", "softProof", "cropAspectRatio"},
+                {"settings", "softProof", "crop", "cropAspectRatio"},
+            )
             or not isinstance(payload["softProof"], bool)
         ):
             raise AgentError("INVALID_PREVIEW_REQUEST", "The preview request is invalid.", 400)
         settings = _parse_settings(payload["settings"])
         crop = _parse_crop(payload.get("crop"))
+        crop_aspect_ratio = (
+            _parse_crop_aspect_ratio(payload["cropAspectRatio"])
+            if "cropAspectRatio" in payload
+            else None
+        )
         await _validate_preview_settings(application, settings)
         effective_settings = await run_in_threadpool(
             application.previews.resolve_settings_for_image,
             image_id,
             settings,
             crop,
+            crop_aspect_ratio,
         )
         hard_margins = await _get_hard_margins(application, effective_settings)
         preview_arguments = (image_id, settings, payload["softProof"])
         result = await run_in_threadpool(
             application.previews.render,
             *preview_arguments,
-            *(() if crop is None else (crop,)),
+            crop,
+            crop_aspect_ratio,
             **({"hard_margins_mm": hard_margins} if hard_margins is not None else {}),
         )
         return result.to_dict()
@@ -459,17 +492,28 @@ def create_router(application: AgentApplication) -> APIRouter:
             )
             return job.to_dict()
         if (
-            set(payload) not in ({"imageId", "settings"}, {"imageId", "settings", "crop"})
+            set(payload) not in (
+                {"imageId", "settings"},
+                {"imageId", "settings", "crop"},
+                {"imageId", "settings", "cropAspectRatio"},
+                {"imageId", "settings", "crop", "cropAspectRatio"},
+            )
             or not isinstance(payload["imageId"], str)
             or not payload["imageId"]
         ):
             raise AgentError("INVALID_PRINT_JOB_REQUEST", "The print-job request is invalid.", 400)
         crop = _parse_crop(payload.get("crop"))
+        crop_aspect_ratio = (
+            _parse_crop_aspect_ratio(payload["cropAspectRatio"])
+            if "cropAspectRatio" in payload
+            else None
+        )
         job_arguments = (payload["imageId"], _parse_settings(payload["settings"]))
         job = await run_in_threadpool(
             application.jobs.create,
             *job_arguments,
-            *(() if crop is None else (crop,)),
+            crop,
+            crop_aspect_ratio=crop_aspect_ratio,
         )
         return job.to_dict()
 

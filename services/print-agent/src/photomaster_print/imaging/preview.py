@@ -344,12 +344,18 @@ class PreviewRenderer:
         image_id: str,
         settings: PrintSettings,
         crop: CropRect | None = None,
+        crop_aspect_ratio: float | None = None,
     ) -> PrintSettings:
         path = self._image_store.get_local_path(image_id)
         try:
             with Image.open(path) as image:
                 oriented = ImageOps.exif_transpose(image)
-                return resolve_orientation_settings(oriented.size, settings, crop)
+                effective_crop = (
+                    fit_crop_to_aspect_ratio(crop, oriented.size, crop_aspect_ratio)
+                    if crop_aspect_ratio is not None
+                    else crop
+                )
+                return resolve_orientation_settings(oriented.size, settings, effective_crop)
         except AgentError:
             raise
         except (OSError, ValueError, TypeError) as error:
@@ -373,10 +379,11 @@ class PreviewRenderer:
         settings: PrintSettings,
         soft_proof: bool,
         crop: CropRect | None = None,
+        crop_aspect_ratio: float | None = None,
         hard_margins_mm: PageMargins | None = None,
     ) -> PreviewResult:
         return self._render_photos(
-            [PrintPhoto(image_id, crop)],
+            [PrintPhoto(image_id, crop, crop_aspect_ratio)],
             settings,
             soft_proof,
             hard_margins_mm=hard_margins_mm,
@@ -414,15 +421,25 @@ class PreviewRenderer:
                 photo = photos[0]
                 path = self._image_store.get_local_path(photo.image_id)
                 with Image.open(path) as image:
+                    oriented = ImageOps.exif_transpose(image)
+                    effective_crop = (
+                        fit_crop_to_aspect_ratio(
+                            photo.crop,
+                            oriented.size,
+                            photo.crop_aspect_ratio,
+                        )
+                        if photo.crop_aspect_ratio is not None
+                        else photo.crop
+                    )
                     effective_settings = resolve_orientation_settings(
-                        ImageOps.exif_transpose(image).size,
+                        oriented.size,
                         settings,
-                        photo.crop,
+                        effective_crop,
                     )
                     page = (
                         compose_print_page(image, effective_settings, dpi)
-                        if photo.crop is None
-                        else compose_print_page(image, effective_settings, dpi, photo.crop)
+                        if effective_crop is None
+                        else compose_print_page(image, effective_settings, dpi, effective_crop)
                     )
                 page = _apply_borderless_preview_expansion(page, settings, dpi)
                 rendered_pages.append(page)
@@ -432,8 +449,17 @@ class PreviewRenderer:
                     path = self._image_store.get_local_path(photo.image_id)
                     with Image.open(path) as image:
                         source = ImageOps.exif_transpose(image).copy()
-                    if photo.crop is not None:
-                        source = source.crop(validate_crop(photo.crop, source.size))
+                    effective_crop = (
+                        fit_crop_to_aspect_ratio(
+                            photo.crop,
+                            source.size,
+                            photo.crop_aspect_ratio,
+                        )
+                        if photo.crop_aspect_ratio is not None
+                        else photo.crop
+                    )
+                    if effective_crop is not None:
+                        source = source.crop(validate_crop(effective_crop, source.size))
                     sources.append(source)
                 rendered_pages = [
                     _apply_borderless_preview_expansion(page, settings, dpi)
@@ -461,7 +487,17 @@ class PreviewRenderer:
         revision_value = {
             "settings": settings.to_dict(),
             "photos": [
-                {"imageId": photo.image_id, "crop": photo.crop.to_dict() if photo.crop else None}
+                {
+                    **{
+                        "imageId": photo.image_id,
+                        "crop": photo.crop.to_dict() if photo.crop else None,
+                    },
+                    **(
+                        {"cropAspectRatio": photo.crop_aspect_ratio}
+                        if photo.crop_aspect_ratio is not None
+                        else {}
+                    ),
+                }
                 for photo in photos
             ],
             "sheet": sheet.to_dict() if sheet is not None else None,
@@ -725,6 +761,38 @@ def validate_crop(crop: CropRect, image_size: tuple[int, int]) -> tuple[float, f
     ):
         raise AgentError("INVALID_CROP", "The crop rectangle must stay inside the oriented photo.", 400)
     return x, y, x + width, y + height
+
+
+def fit_crop_to_aspect_ratio(
+    crop: CropRect | None,
+    image_size: tuple[int, int],
+    aspect_ratio: float,
+) -> CropRect:
+    if (
+        isinstance(aspect_ratio, bool)
+        or not isinstance(aspect_ratio, (int, float))
+        or not math.isfinite(aspect_ratio)
+        or aspect_ratio <= 0
+    ):
+        raise AgentError("INVALID_CROP", "The crop aspect ratio must be a positive number.", 400)
+    if crop is None:
+        left, top, right, bottom = 0.0, 0.0, float(image_size[0]), float(image_size[1])
+    else:
+        left, top, right, bottom = validate_crop(crop, image_size)
+    width, height = right - left, bottom - top
+    ratio = float(aspect_ratio)
+    if width / height > ratio:
+        width = height * ratio
+    else:
+        height = width / ratio
+    if not math.isfinite(width) or not math.isfinite(height) or width <= 0 or height <= 0:
+        raise AgentError("INVALID_CROP", "The crop aspect ratio is outside the supported range.", 400)
+    return CropRect(
+        left + (right - left - width) / 2,
+        top + (bottom - top - height) / 2,
+        width,
+        height,
+    )
 
 
 def _page_layout(

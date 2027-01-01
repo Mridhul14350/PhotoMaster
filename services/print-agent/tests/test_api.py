@@ -152,15 +152,25 @@ class FakePreviews:
     def __init__(self):
         self.calls = []
         self.hard_margins_mm = None
+        self.crop_aspect_ratio = None
 
-    def resolve_settings_for_image(self, image_id, settings, crop=None):
+    def resolve_settings_for_image(self, image_id, settings, crop=None, crop_aspect_ratio=None):
         return settings
 
     def resolve_settings_for_sheet(self, settings, sheet, photo_count):
         return settings
 
-    def render(self, image_id, settings, soft_proof, crop=None, hard_margins_mm=None):
+    def render(
+        self,
+        image_id,
+        settings,
+        soft_proof,
+        crop=None,
+        crop_aspect_ratio=None,
+        hard_margins_mm=None,
+    ):
         self.hard_margins_mm = hard_margins_mm
+        self.crop_aspect_ratio = crop_aspect_ratio
         self.calls.append(("render", image_id, settings, soft_proof, crop))
         return PREVIEW
 
@@ -173,8 +183,10 @@ class FakePreviews:
 class FakeJobs:
     def __init__(self):
         self.calls = []
+        self.crop_aspect_ratio = None
 
-    def create(self, image_id, settings, crop=None, photos=None, sheet=None):
+    def create(self, image_id, settings, crop=None, photos=None, sheet=None, crop_aspect_ratio=None):
+        self.crop_aspect_ratio = crop_aspect_ratio
         self.calls.append(("create", image_id, settings, crop, photos, sheet))
         return JOB
 
@@ -318,6 +330,48 @@ class PrintApiTests(unittest.TestCase):
                 )
                 self.assertEqual(response.status_code, 400)
                 self.assertEqual(response.json()["error"]["code"], "INVALID_PRINT_SETTINGS")
+
+    def test_preview_accepts_positive_crop_aspect_ratio(self):
+        response = self.client.post(
+            f"/api/images/{IMAGE.id}/preview",
+            headers=self.headers,
+            json={
+                "settings": SETTINGS.to_dict(),
+                "softProof": False,
+                "cropAspectRatio": 1.5,
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.application.previews.crop_aspect_ratio, 1.5)
+
+    def test_preview_rejects_nonpositive_crop_aspect_ratio(self):
+        response = self.client.post(
+            f"/api/images/{IMAGE.id}/preview",
+            headers=self.headers,
+            json={
+                "settings": SETTINGS.to_dict(),
+                "softProof": False,
+                "cropAspectRatio": 0,
+            },
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["error"]["code"], "INVALID_CROP")
+
+    def test_job_route_forwards_crop_aspect_ratio(self):
+        response = self.client.post(
+            "/api/print/jobs",
+            headers=self.headers,
+            json={
+                "imageId": IMAGE.id,
+                "settings": SETTINGS.to_dict(),
+                "cropAspectRatio": 1.5,
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.application.jobs.crop_aspect_ratio, 1.5)
 
     def test_preview_passes_driver_hard_margins_to_renderer(self):
         measured = PageMargins(top_mm=1, right_mm=2, bottom_mm=3, left_mm=4)
@@ -799,10 +853,23 @@ class PrintApiConcurrencyTests(unittest.TestCase):
         release_preview = threading.Event()
 
         class BlockingPreviews:
-            def resolve_settings_for_image(self, image_id, settings, crop=None):
+            def resolve_settings_for_image(
+                self,
+                image_id,
+                settings,
+                crop=None,
+                crop_aspect_ratio=None,
+            ):
                 return settings
 
-            def render(self, image_id, settings, soft_proof):
+            def render(
+                self,
+                image_id,
+                settings,
+                soft_proof,
+                crop=None,
+                crop_aspect_ratio=None,
+            ):
                 preview_started.set()
                 release_preview.wait()
                 return PREVIEW
