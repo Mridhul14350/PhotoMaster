@@ -218,14 +218,13 @@ class PrinterServiceTests(unittest.TestCase):
         self.assertEqual(self.adapter.applied, [])
         self.assertIsNone(self.store.get_settings("Photo Printer"))
 
-    def test_unsupported_saved_color_mode_is_rejected_without_replacing_saved_value(self):
+    def test_unsupported_saved_color_mode_is_returned_for_ui_capability_recovery(self):
         saved = replace(SETTINGS, color_mode_id="driver-monochrome")
         self.store.save_settings("Photo Printer", saved)
 
-        with self.assertRaises(AgentError) as raised:
-            self.service.get_settings("Photo Printer")
+        current = self.service.get_settings("Photo Printer")
 
-        self.assertEqual(raised.exception.code, "UNSUPPORTED_PRINT_SETTINGS")
+        self.assertEqual(current, saved)
         self.assertEqual(self.store.get_settings("Photo Printer"), saved)
 
     def test_rejects_unsupported_high_speed_before_apply_or_persist(self):

@@ -123,13 +123,6 @@ class PrinterService:
             )
             borderless_supported = borderless_selection_supported(capabilities, saved)
             high_speed_supported = high_speed_selection_supported(capabilities, saved)
-            color_mode_supported = color_mode_selection_supported(capabilities, saved)
-            if not color_mode_supported:
-                raise AgentError(
-                    "UNSUPPORTED_PRINT_SETTINGS",
-                    "The selected color mode is not supported for the selected paper and media.",
-                    400,
-                )
             if not borderless_supported or not high_speed_supported:
                 if not high_speed_supported and saved.high_speed is not None:
                     saved = replace(saved, high_speed=None)

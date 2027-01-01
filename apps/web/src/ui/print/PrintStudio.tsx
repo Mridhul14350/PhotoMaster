@@ -157,6 +157,9 @@ export function PrintStudio() {
   const [uploadPaused, setUploadPaused] = useState(false);
   const attemptId = useRef(0);
   const capabilityAttemptId = useRef(0);
+  const colorModeSaveQueue = useRef<Promise<void>>(Promise.resolve());
+  const colorModeSaveAttemptId = useRef(0);
+  const lastSavedColorModes = useRef(new Map<string, string | null>());
   const photoFileRef = useRef<HTMLInputElement>(null);
   const photoIdRef = useRef(0);
   const batchBusyRef = useRef(false);
@@ -183,6 +186,38 @@ export function PrintStudio() {
     settings && sheetSelection
       ? sheetPreviewKey(settings, softProof, sheetPhotos, sheetSelection)
       : "";
+
+  const saveColorModeSettings = (
+    client: NonNullable<typeof api>,
+    next: PrintSettings,
+    restoreLastSavedOnFailure: boolean,
+  ) => {
+    const saveAttempt = ++colorModeSaveAttemptId.current;
+    const context = capabilityContextKey(next);
+    const save = async () => {
+      if (saveAttempt !== colorModeSaveAttemptId.current) return;
+      try {
+        await client.savePrinterSettings(next.printerName, next);
+        lastSavedColorModes.current.set(context, next.colorModeId ?? null);
+      } catch (error) {
+        if (saveAttempt !== colorModeSaveAttemptId.current) return;
+        setActionError(`Could not save color mode setting. ${messageOf(error)}`);
+        if (!restoreLastSavedOnFailure) return;
+        const colorModeId = lastSavedColorModes.current.get(context) ?? null;
+        setSettings((current) => {
+          if (
+            !current ||
+            current.colorModeId !== next.colorModeId ||
+            capabilityContextKey(current) !== context
+          ) {
+            return current;
+          }
+          return { ...current, colorModeId };
+        });
+      }
+    };
+    colorModeSaveQueue.current = colorModeSaveQueue.current.then(save, save);
+  };
 
   const connectWithConnection = useCallback(async (connectionDetails: PrintAgentConnection) => {
     const attempt = ++attemptId.current;
@@ -234,15 +269,23 @@ export function PrintStudio() {
           availableCapabilities,
           printerSettings,
         );
-        setSettings({
+        const recoveredSettings = {
           ...printerSettings,
           ...(!highSpeedSupported ? { highSpeed: null } : {}),
           ...(!colorModeSupported ? { colorModeId: null } : {}),
-        });
+        };
+        lastSavedColorModes.current.set(
+          capabilityContextKey(printerSettings),
+          colorModeSupported ? printerSettings.colorModeId ?? null : null,
+        );
+        setSettings(recoveredSettings);
         if (!colorModeSupported) {
           setActionError(
             "Color mode selection cleared because the selected paper and media do not report both Color and Black and white.",
           );
+          if (printerSettings.colorModeId != null) {
+            saveColorModeSettings(client, recoveredSettings, false);
+          }
         }
       } else {
         setCapabilities(null);
@@ -516,15 +559,23 @@ export function PrintStudio() {
       setLoadedCapabilityContext(capabilityContextKey(nextSettings));
       const highSpeedSupported = hasSupportedHighSpeedSelection(nextCapabilities, nextSettings);
       const colorModeSupported = hasSupportedColorModeSelection(nextCapabilities, nextSettings);
-      setSettings({
+      const recoveredSettings = {
         ...nextSettings,
         ...(!highSpeedSupported ? { highSpeed: null } : {}),
         ...(!colorModeSupported ? { colorModeId: null } : {}),
-      });
+      };
+      lastSavedColorModes.current.set(
+        capabilityContextKey(nextSettings),
+        colorModeSupported ? nextSettings.colorModeId ?? null : null,
+      );
+      setSettings(recoveredSettings);
       if (!colorModeSupported) {
         setActionError(
           "Color mode selection cleared because the selected paper and media do not report both Color and Black and white.",
         );
+        if (nextSettings.colorModeId != null) {
+          saveColorModeSettings(api, recoveredSettings, false);
+        }
       }
     } catch (error) {
       if (request !== capabilityAttemptId.current) return;
@@ -540,6 +591,9 @@ export function PrintStudio() {
       (change.paperSizeId !== undefined && change.paperSizeId !== settings.paperSizeId) ||
       (change.mediaTypeId !== undefined && change.mediaTypeId !== settings.mediaTypeId);
     setSettings(next);
+    if (change.colorModeId !== undefined && api) {
+      saveColorModeSettings(api, next, true);
+    }
     if (!capabilityContextChanged) return;
 
     setLoadedCapabilityContext(null);

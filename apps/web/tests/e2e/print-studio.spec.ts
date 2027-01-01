@@ -35,13 +35,34 @@ type FakeOptions = {
   colorModeCapabilities?: boolean;
   monochromeOnly?: boolean;
   contextualColorMode?: boolean;
+  initialColorModeId?: string;
+  secondPrinterColorModeId?: string;
+  failedSettingsSaves?: number[];
+  settingsSaveDelayMs?: number;
+  firstSettingsSaveDelayMs?: number;
 };
 
 async function fakeLoopback(page: Page, options: FakeOptions = {}) {
   let failuresLeft = options.failRequests ?? 0;
   let uploadNumber = 0;
   let jobNumber = 0;
-  let currentSettings: Record<string, unknown> = { ...SETTINGS };
+  let settingsSaveNumber = 0;
+  const printerSettings: Record<string, Record<string, unknown>> = {
+    "Synthetic Printer": {
+      ...SETTINGS,
+      ...(options.initialColorModeId ? {
+        mediaTypeId: "glossy",
+        colorModeId: options.initialColorModeId,
+      } : {}),
+    },
+    ...(options.secondPrinterColorModeId ? {
+      "Secondary Printer": {
+        ...SETTINGS,
+        printerName: "Secondary Printer",
+        colorModeId: options.secondPrinterColorModeId,
+      },
+    } : {}),
+  };
   const failedUploads = new Set(options.failedUploads ?? []);
   const jobs = new Map<string, { status: "queued" | "completed" | "failed"; errorMessage?: string }>();
   const requests: { url: string; method: string; headers: Record<string, string>; body: string }[] = [];
@@ -106,7 +127,12 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
         status: 200,
         headers: cors,
         contentType: "application/json",
-        body: JSON.stringify([{ name: "Synthetic Printer", isDefault: true }]),
+        body: JSON.stringify([
+          { name: "Synthetic Printer", isDefault: true },
+          ...(options.secondPrinterColorModeId
+            ? [{ name: "Secondary Printer", isDefault: false }]
+            : []),
+        ]),
       });
     } else if (url.pathname.endsWith("/capabilities")) {
       const capabilityPaper = url.searchParams.get("paperSizeId");
@@ -176,8 +202,35 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
         }),
       });
     } else if (url.pathname.endsWith("/settings")) {
+      const printerName = decodeURIComponent(url.pathname.split("/").at(-2) ?? "");
+      const currentSettings = printerSettings[printerName];
+      if (!currentSettings) {
+        await route.fulfill({ status: 404, headers: cors, contentType: "application/json", body: "{}" });
+        return;
+      }
       if (method === "PUT") {
-        currentSettings = JSON.parse(body);
+        settingsSaveNumber++;
+        if (settingsSaveNumber === 1 && options.firstSettingsSaveDelayMs) {
+          await new Promise((resolve) => setTimeout(resolve, options.firstSettingsSaveDelayMs));
+        }
+        if (options.failedSettingsSaves?.includes(settingsSaveNumber)) {
+          if (options.settingsSaveDelayMs) {
+            await new Promise((resolve) => setTimeout(resolve, options.settingsSaveDelayMs));
+          }
+          await route.fulfill({
+            status: 400,
+            headers: cors,
+            contentType: "application/json",
+            body: JSON.stringify({
+              error: {
+                code: "UNSUPPORTED_PRINT_SETTINGS",
+                message: "The selected color mode is not supported for the selected paper and media.",
+              },
+            }),
+          });
+          return;
+        }
+        printerSettings[printerName] = JSON.parse(body);
         await route.fulfill({ status: 204, headers: cors });
       } else {
         await route.fulfill({
@@ -401,7 +454,12 @@ test("color mode uses the driver default and carries the selected driver option"
   await expect(colorMode.getByRole("option", { name: "Black and white (Monochrome)", exact: true }))
     .toHaveAttribute("value", "driver-monochrome");
 
+  const savedSettings = page.waitForResponse((response) =>
+    response.request().method() === "PUT" &&
+    new URL(response.url()).pathname.endsWith("/settings"),
+  );
   await colorMode.selectOption("driver-black-and-white");
+  expect((await savedSettings).status()).toBe(204);
   await expect(page.getByRole("button", { name: "Print photos one per page" })).toBeEnabled();
   await page.getByRole("button", { name: "Print photos one per page" }).click();
 
@@ -413,6 +471,90 @@ test("color mode uses the driver default and carries the selected driver option"
   ).settings;
   expect(previewSettings.at(-1).colorModeId).toBe("driver-black-and-white");
   expect(jobSettings.colorModeId).toBe("driver-black-and-white");
+
+  await page.reload();
+  await expect(page.getByLabel("Color mode")).toHaveValue("driver-black-and-white");
+});
+
+test("stale saved color mode does not block connection and is cleared", async ({ page }) => {
+  await page.goto("/print-studio/");
+  const requests = await fakeLoopback(page, {
+    contextualColorMode: true,
+    initialColorModeId: "driver-black-and-white",
+  });
+  const savedSettings = page.waitForResponse((response) =>
+    response.request().method() === "PUT" &&
+    new URL(response.url()).pathname.endsWith("/settings"),
+  );
+  await connectWithConfiguredAgent(page);
+
+  await expect(page.getByRole("alert")).toContainText("Color mode selection cleared");
+  await expect(page.getByLabel("Color mode")).toHaveCount(0);
+  expect((await savedSettings).status()).toBe(204);
+  const recoverySettings = requests.find(
+    (request) => request.url.endsWith("/settings") && request.method === "PUT",
+  );
+  expect(JSON.parse(recoverySettings?.body ?? "{}").colorModeId).toBeNull();
+});
+
+test("consecutive color-mode save failures restore the last persisted selection", async ({ page }) => {
+  await page.goto("/print-studio/");
+  await fakeLoopback(page, {
+    colorModeCapabilities: true,
+    failedSettingsSaves: [1, 2],
+    settingsSaveDelayMs: 100,
+  });
+  await connectWithConfiguredAgent(page);
+
+  const colorMode = page.getByLabel("Color mode");
+  await colorMode.selectOption("driver-black-and-white");
+  await colorMode.selectOption("driver-monochrome");
+
+  await expect(colorMode).toHaveValue("");
+  await expect(page.getByRole("alert")).toContainText("Could not save color mode setting.");
+});
+
+test("color-mode save failure restores the selected printer's persisted mode", async ({ page }) => {
+  await page.goto("/print-studio/");
+  await fakeLoopback(page, {
+    colorModeCapabilities: true,
+    secondPrinterColorModeId: "driver-black-and-white",
+    failedSettingsSaves: [1],
+  });
+  await connectWithConfiguredAgent(page);
+  await page.getByLabel("Printer").selectOption("Secondary Printer");
+
+  const colorMode = page.getByLabel("Color mode");
+  await expect(colorMode).toHaveValue("driver-black-and-white");
+  await colorMode.selectOption("driver-color");
+
+  await expect(colorMode).toHaveValue("driver-black-and-white");
+  await expect(page.getByRole("alert")).toContainText("Could not save color mode setting.");
+});
+
+test("late color-mode save for another printer does not replace its rollback baseline", async ({ page }) => {
+  await page.goto("/print-studio/");
+  await fakeLoopback(page, {
+    colorModeCapabilities: true,
+    secondPrinterColorModeId: "driver-black-and-white",
+    failedSettingsSaves: [2],
+    firstSettingsSaveDelayMs: 300,
+  });
+  await connectWithConfiguredAgent(page);
+
+  const firstSave = page.waitForResponse((response) =>
+    response.request().method() === "PUT" &&
+    new URL(response.url()).pathname.endsWith("/Synthetic%20Printer/settings"),
+  );
+  await page.getByLabel("Color mode").selectOption("driver-color");
+  await page.getByLabel("Printer").selectOption("Secondary Printer");
+  const colorMode = page.getByLabel("Color mode");
+  await expect(colorMode).toHaveValue("driver-black-and-white");
+  expect((await firstSave).status()).toBe(204);
+  await colorMode.selectOption("driver-color");
+
+  await expect(colorMode).toHaveValue("driver-black-and-white");
+  await expect(page.getByRole("alert")).toContainText("Could not save color mode setting.");
 });
 
 test("color mode selector is hidden when the driver reports monochrome only", async ({ page }) => {
