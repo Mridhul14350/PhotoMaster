@@ -62,7 +62,8 @@ def _parse_settings(value: Any) -> PrintSettings:
         "renderingIntent",
         "colorOwner",
     }
-    if set(payload) != required:
+    expansion_fields = {"borderlessExpansionId", "borderlessExpansionMm"}
+    if set(payload) not in (required, required | expansion_fields):
         raise AgentError("INVALID_PRINT_SETTINGS", message, 400)
 
     text_fields = ("printerName", "paperSizeId", "mediaTypeId", "qualityId")
@@ -82,6 +83,22 @@ def _parse_settings(value: Any) -> PrintSettings:
     ):
         raise AgentError("INVALID_PRINT_SETTINGS", message, 400)
     if not isinstance(payload["borderless"], bool):
+        raise AgentError("INVALID_PRINT_SETTINGS", message, 400)
+    expansion_id = payload.get("borderlessExpansionId")
+    expansion_mm = payload.get("borderlessExpansionMm")
+    if (
+        (expansion_id is not None and (not isinstance(expansion_id, str) or not expansion_id))
+        or (
+            expansion_mm is not None
+            and (
+                isinstance(expansion_mm, bool)
+                or not isinstance(expansion_mm, (int, float))
+                or not math.isfinite(expansion_mm)
+                or expansion_mm <= 0
+            )
+        )
+        or ((expansion_id is None) != (expansion_mm is None))
+    ):
         raise AgentError("INVALID_PRINT_SETTINGS", message, 400)
     profile_id = payload["profileId"]
     if profile_id is not None and not isinstance(profile_id, str):
@@ -104,6 +121,8 @@ def _parse_settings(value: Any) -> PrintSettings:
         profile_id,
         rendering_intent,
         color_owner,
+        expansion_id,
+        float(expansion_mm) if expansion_mm is not None else None,
     )
 
 

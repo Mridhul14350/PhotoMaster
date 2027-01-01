@@ -19,6 +19,7 @@ import type {
   PrintLogEntry,
   PrintPreset,
   PrintSettings,
+  BorderlessExpansionOption,
   SheetLayout,
   PrinterCapabilities,
   PrinterSummary,
@@ -435,7 +436,31 @@ export function PrintStudio() {
   };
 
   const updateSettings = (change: Partial<PrintSettings>) => {
-    setSettings((current) => current ? { ...current, ...change } : current);
+    if (!settings) return;
+    let next = { ...settings, ...change };
+    const paperOrMediaChanged =
+      (change.paperSizeId !== undefined && change.paperSizeId !== settings.paperSizeId) ||
+      (change.mediaTypeId !== undefined && change.mediaTypeId !== settings.mediaTypeId);
+    if (
+      settings.borderless &&
+      paperOrMediaChanged &&
+      !(
+        capabilities?.supportsBorderless &&
+        next.paperSizeId === capabilities.borderlessPaperSizeId &&
+        next.mediaTypeId === capabilities.borderlessMediaTypeId
+      )
+    ) {
+      next = {
+        ...next,
+        borderless: false,
+        borderlessExpansionId: null,
+        borderlessExpansionMm: null,
+      };
+      setActionError(
+        "Borderless selection cleared because the new paper and media do not have a matching driver capability.",
+      );
+    }
+    setSettings(next);
   };
 
   const updateOrientation = (orientation: PaperOrientation) => {
@@ -459,6 +484,25 @@ export function PrintStudio() {
         ? currentSheetPreviewKey
         : previewKey(settings, softProof, activeCrop)
     );
+  const currentBorderlessSupported = !!(
+    settings &&
+    capabilities?.supportsBorderless &&
+    settings.paperSizeId === capabilities.borderlessPaperSizeId &&
+    settings.mediaTypeId === capabilities.borderlessMediaTypeId
+  );
+  const borderlessOptions: BorderlessExpansionOption[] = currentBorderlessSupported
+    ? (capabilities?.borderlessExpansions ?? []).filter((option) =>
+        typeof option.amountMm === "number" &&
+        Number.isFinite(option.amountMm) &&
+        option.amountMm > 0
+      )
+    : [];
+  const selectedBorderlessOption = borderlessOptions.find(
+    (option) =>
+      option.id === settings?.borderlessExpansionId &&
+      option.amountMm === settings?.borderlessExpansionMm,
+  );
+  const borderlessReady = !settings?.borderless || !!selectedBorderlessOption;
   const canPrint =
     connection === "connected" &&
     !!api &&
@@ -471,6 +515,7 @@ export function PrintStudio() {
     !!settings.mediaTypeId &&
     !!settings.qualityId &&
     !!settings.colorOwner &&
+    borderlessReady &&
     !batchBusy &&
     (outputMode === "n-up"
       ? sheetReady && !!sheetSelection
@@ -956,7 +1001,7 @@ export function PrintStudio() {
           )}
           <div className={`print-paper-stage${softProof ? " is-soft-proof" : ""}`}>
           <div
-            className="print-paper"
+            className={`print-paper${settings?.borderless ? " is-borderless" : ""}`}
             style={{
               aspectRatio: preview?.layout
                 ? `${preview.layout.widthMm} / ${preview.layout.heightMm}`
@@ -1015,6 +1060,12 @@ export function PrintStudio() {
             </p>
           )}
           {previewError && <p className="print-warning" role="alert">{previewError}</p>}
+          {settings?.borderless && selectedBorderlessOption && (
+            <p className="print-borderless-preview" role="status">
+              Image extends {selectedBorderlessOption.amountMm} mm past each paper edge;
+              {" "}the preview shows edge content cropped at the paper boundary.
+            </p>
+          )}
           {preview?.gamutWarnings.length ? (
             <ul className="print-warning-list" aria-label="Out-of-gamut warnings">
               {preview.gamutWarnings.map((warning) => <li key={warning}>{warning}</li>)}
@@ -1197,14 +1248,57 @@ export function PrintStudio() {
               <input
                 type="checkbox"
                 checked={settings?.borderless ?? false}
-                disabled={!capabilities?.supportsBorderless}
-                onChange={(event) => updateSettings({ borderless: event.target.checked })}
+                disabled={!currentBorderlessSupported}
+                onChange={(event) => {
+                  if (!event.target.checked) {
+                    updateSettings({
+                      borderless: false,
+                      borderlessExpansionId: null,
+                      borderlessExpansionMm: null,
+                    });
+                    return;
+                  }
+                  const defaultOption = borderlessOptions.find(
+                    (option) => option.id === capabilities?.defaultBorderlessExpansionId,
+                  );
+                  updateSettings({
+                    borderless: true,
+                    borderlessExpansionId: defaultOption?.id ?? null,
+                    borderlessExpansionMm: defaultOption?.amountMm ?? null,
+                  });
+                }}
                 aria-label="Borderless"
               />
               Borderless
             </label>
-            {!capabilities?.supportsBorderless && (
-              <p className="print-muted-copy">Borderless printing is not supported by this printer.</p>
+            {!currentBorderlessSupported && (
+              <p className="print-muted-copy">
+                Borderless printing is unavailable for the selected paper and media; the driver default remains in effect.
+              </p>
+            )}
+            {currentBorderlessSupported && (
+              <label className="print-field">
+                <span>Borderless expansion</span>
+                <select
+                  value={settings?.borderlessExpansionId ?? ""}
+                  disabled={!settings?.borderless}
+                  onChange={(event) => {
+                    const option = borderlessOptions.find((candidate) => candidate.id === event.target.value);
+                    updateSettings({
+                      borderlessExpansionId: option?.id ?? null,
+                      borderlessExpansionMm: option?.amountMm ?? null,
+                    });
+                  }}
+                  aria-label="Borderless expansion"
+                >
+                  {!settings?.borderless && <option value="">Driver default</option>}
+                  {borderlessOptions.map((option) => (
+                    <option key={option.id} value={option.id}>
+                      {option.label} · {option.amountMm} mm
+                    </option>
+                  ))}
+                </select>
+              </label>
             )}
 
             <div className="print-field-pair">
@@ -1263,7 +1357,9 @@ export function PrintStudio() {
           </button>
           {!canPrint && (
             <p className="print-muted-copy">
-              {!image
+              {!borderlessReady
+                ? "Choose a driver-reported borderless expansion before printing."
+                : !image
                 ? "Choose a photo after connecting to enable printing."
                 : previewPending || !currentPreview
                   ? "Wait for a current preview before printing."

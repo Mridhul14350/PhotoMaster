@@ -26,12 +26,14 @@ type FakeOptions = {
   failedUploads?: string[];
   failedJobs?: number[];
   pendingJobs?: boolean;
+  borderlessCapabilities?: boolean;
 };
 
 async function fakeLoopback(page: Page, options: FakeOptions = {}) {
   let failuresLeft = options.failRequests ?? 0;
   let uploadNumber = 0;
   let jobNumber = 0;
+  let currentSettings: Record<string, unknown> = { ...SETTINGS };
   const failedUploads = new Set(options.failedUploads ?? []);
   const jobs = new Map<string, { status: "queued" | "completed" | "failed"; errorMessage?: string }>();
   const requests: { url: string; method: string; headers: Record<string, string>; body: string }[] = [];
@@ -105,22 +107,39 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
         contentType: "application/json",
         body: JSON.stringify({
           paperSizes: [{ id: "4x6", label: "4 × 6 in" }],
-          mediaTypes: [{ id: "matte", label: "Matte" }],
+          mediaTypes: [
+            { id: "matte", label: "Matte" },
+            ...(options.borderlessCapabilities ? [{ id: "glossy", label: "Glossy" }] : []),
+          ],
           qualityLevels: [
             { id: "high", label: "Driver quality -4", semanticLabel: "High Quality" },
             { id: "custom", label: "Driver custom quality" },
           ],
-          supportsBorderless: false,
+          supportsBorderless: options.borderlessCapabilities ?? false,
+          ...(options.borderlessCapabilities ? {
+            borderlessPaperSizeId: "4x6",
+            borderlessMediaTypeId: "matte",
+            borderlessExpansions: [
+              { id: "driver-expansion-middle", label: "Middle", amountMm: 1.25 },
+            ],
+            defaultBorderlessExpansionId: "driver-expansion-middle",
+            borderlessDefault: false,
+          } : {}),
           colorOwners: ["app", "driver"],
         }),
       });
     } else if (url.pathname.endsWith("/settings")) {
-      await route.fulfill({
-        status: 200,
-        headers: cors,
-        contentType: "application/json",
-        body: JSON.stringify(SETTINGS),
-      });
+      if (method === "PUT") {
+        currentSettings = JSON.parse(body);
+        await route.fulfill({ status: 204, headers: cors });
+      } else {
+        await route.fulfill({
+          status: 200,
+          headers: cors,
+          contentType: "application/json",
+          body: JSON.stringify(currentSettings),
+        });
+      }
     } else if (url.pathname === "/api/profiles") {
       await route.fulfill({
         status: 200,
@@ -285,6 +304,43 @@ test("quality uses semantic labels only when the driver reports them", async ({ 
     "value",
     "custom",
   );
+});
+
+test("borderless uses the reported expansion and clears it when the media changes", async ({ page }) => {
+  const requests = await fakeLoopback(page, { borderlessCapabilities: true, previewDelayMs: 100 });
+  await page.goto("/print-studio/");
+  await connectWithConfiguredAgent(page);
+  await choosePhotos(page, [
+    { name: "borderless.jpg", mimeType: "image/jpeg", buffer: Buffer.from("borderless photo") },
+  ]);
+  await expect(page.locator(".print-batch-status")).toHaveText("ready");
+
+  const printButton = page.getByRole("button", { name: "Print photos one per page" });
+  const borderless = page.getByRole("checkbox", { name: "Borderless", exact: true });
+  await expect(borderless).toBeEnabled();
+  await borderless.check();
+  await expect(page.getByText(/Image extends 1\.25 mm past each paper edge/)).toBeVisible();
+  await expect(page.getByText(/Preview updating/)).toBeVisible();
+  await expect(printButton).toBeDisabled();
+  await expect(printButton).toBeEnabled();
+
+  await printButton.click();
+  await expect(page.locator(".print-batch-status")).toHaveText("completed");
+  const jobSettings = JSON.parse(requests.find((request) =>
+    request.url === "/api/print/jobs" && request.method === "POST",
+  )!.body).settings;
+  expect(jobSettings).toMatchObject({
+    borderless: true,
+    borderlessExpansionId: "driver-expansion-middle",
+    borderlessExpansionMm: 1.25,
+    paperSizeId: "4x6",
+    mediaTypeId: "matte",
+  });
+
+  await page.getByLabel("Media type", { exact: true }).selectOption("glossy");
+  await expect(borderless).toBeDisabled();
+  await expect(borderless).not.toBeChecked();
+  await expect(page.getByRole("alert")).toContainText("Borderless selection cleared");
 });
 
 test("crop state is independent per photo and the preview crop is submitted", async ({ page }) => {

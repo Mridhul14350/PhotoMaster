@@ -81,13 +81,16 @@ enforced by the agent. RAW decoding is not supported.
 
 For this vertical slice, color management is driver-managed. ICC conversion,
 soft-proofing, monitor profiling, gamut analysis, saved presets, test targets,
-and packaging are not implemented. Printer capabilities are reported from the
-installed driver, but the public capabilities describe only what the agent's
-print path can apply. Although some drivers advertise borderless printing, this
-GDI path cannot apply that option through a supported mechanism, so the agent
-reports `supportsBorderless: false` and rejects borderless settings before
-saving or queueing. Borderless printing is unavailable even when a driver
-advertises it.
+and packaging are not implemented. Printer capabilities are reported from the installed driver, but the public
+capabilities describe only what the agent's print path can apply. Borderless
+printing is available only when the driver reports a paper/media-specific
+option with an explicit expansion amount and Windows PrintTicket can apply
+that exact option to the active GDI job. Unsupported or ambiguous options stay
+unavailable; no expansion amount is inferred. The preview illustrates the
+reported overrun and crops edge content at the paper boundary, but cannot
+guarantee the printer's physical edge clipping or output quality. Driver
+behavior must be verified manually on the target printer before relying on
+borderless output.
 
 ## Manual Windows acceptance checklist
 

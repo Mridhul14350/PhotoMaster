@@ -2,6 +2,7 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import replace
+import math
 
 from ..errors import AgentError
 from ..models import (
@@ -11,6 +12,32 @@ from ..models import (
     PrinterSummary,
 )
 from ..storage import StateStore
+
+
+def borderless_selection_supported(
+    capabilities: PrinterCapabilities,
+    settings: PrintSettings,
+) -> bool:
+    if not settings.borderless:
+        return (
+            settings.borderless_expansion_id is None
+            and settings.borderless_expansion_mm is None
+        )
+    if (
+        not capabilities.supports_borderless
+        or settings.paper_size_id != capabilities.borderless_paper_size_id
+        or settings.media_type_id != capabilities.borderless_media_type_id
+        or not isinstance(settings.borderless_expansion_id, str)
+        or isinstance(settings.borderless_expansion_mm, bool)
+        or not isinstance(settings.borderless_expansion_mm, (int, float))
+    ):
+        return False
+    return any(
+        option.id == settings.borderless_expansion_id
+        and option.amount_mm is not None
+        and option.amount_mm == settings.borderless_expansion_mm
+        for option in capabilities.borderless_expansions
+    )
 
 
 class PrinterAdapter(ABC):
@@ -46,8 +73,16 @@ class PrinterService:
     def get_settings(self, printer_name: str | None = None) -> PrintSettings:
         selected_name = self._resolve_printer_name(printer_name)
         saved = self.store.get_settings(selected_name)
+        capabilities = self._agent_capabilities(selected_name)
         if saved is not None:
-            return replace(saved, borderless=False)
+            if not borderless_selection_supported(capabilities, saved):
+                return replace(
+                    saved,
+                    borderless=False,
+                    borderless_expansion_id=None,
+                    borderless_expansion_mm=None,
+                )
+            return saved
 
         settings = self.adapter.get_settings(selected_name)
         if settings.printer_name != selected_name or settings.color_owner is not ColorOwner.DRIVER:
@@ -56,7 +91,14 @@ class PrinterService:
                 "Driver-managed settings are unavailable for this printer.",
                 503,
             )
-        return replace(settings, borderless=False)
+        if not borderless_selection_supported(capabilities, settings):
+            return replace(
+                settings,
+                borderless=False,
+                borderless_expansion_id=None,
+                borderless_expansion_mm=None,
+            )
+        return settings
 
     def save_settings(self, printer_name: str, settings: PrintSettings) -> None:
         self._require_printer(printer_name)
@@ -88,11 +130,21 @@ class PrinterService:
             )
             and any(option.id == settings.media_type_id for option in capabilities.media_types)
             and any(option.id == settings.quality_id for option in capabilities.quality_levels)
-            and (not settings.borderless or capabilities.supports_borderless)
+            and borderless_selection_supported(capabilities, settings)
             and settings.color_owner is ColorOwner.DRIVER
             and ColorOwner.DRIVER in capabilities.color_owners
         )
         if not supported:
+            if (
+                settings.borderless
+                or settings.borderless_expansion_id is not None
+                or settings.borderless_expansion_mm is not None
+            ):
+                raise AgentError(
+                    "UNSUPPORTED_PRINT_SETTINGS",
+                    "Borderless printing or its expansion is not supported for the selected paper and media.",
+                    400,
+                )
             raise AgentError(
                 "UNSUPPORTED_PRINT_SETTINGS",
                 "One or more selected settings are not supported by this printer.",
@@ -103,9 +155,43 @@ class PrinterService:
         self.store.save_settings(printer_name, settings)
 
     def _agent_capabilities(self, printer_name: str) -> PrinterCapabilities:
+        capabilities = self.adapter.get_capabilities(printer_name)
+        supported_options = [
+            option
+            for option in capabilities.borderless_expansions
+            if option.amount_mm is not None
+            and isinstance(option.amount_mm, (int, float))
+            and not isinstance(option.amount_mm, bool)
+            and math.isfinite(option.amount_mm)
+            and option.amount_mm > 0
+        ]
+        profile_supported = (
+            capabilities.borderless_paper_size_id is not None
+            and any(
+                option.id == capabilities.borderless_paper_size_id
+                for option in capabilities.paper_sizes
+            )
+            and capabilities.borderless_media_type_id is not None
+            and any(
+                option.id == capabilities.borderless_media_type_id
+                for option in capabilities.media_types
+            )
+            and bool(supported_options)
+        )
         return replace(
-            self.adapter.get_capabilities(printer_name),
-            supports_borderless=False,
+            capabilities,
+            supports_borderless=capabilities.supports_borderless and profile_supported,
+            borderless_expansions=(
+                supported_options if profile_supported else []
+            ),
+            default_borderless_expansion_id=(
+                capabilities.default_borderless_expansion_id
+                if profile_supported
+                else None
+            ),
+            borderless_default=(
+                capabilities.borderless_default if profile_supported else False
+            ),
         )
 
     def _require_printer(self, printer_name: str) -> None:

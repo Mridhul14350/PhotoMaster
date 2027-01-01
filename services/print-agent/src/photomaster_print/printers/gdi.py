@@ -1,6 +1,7 @@
 """Windows GDI print submission using the validated driver settings."""
 
 import copy
+import math
 import re
 import threading
 from collections.abc import Callable
@@ -10,6 +11,7 @@ from PIL import Image
 
 from ..errors import AgentError
 from ..models import PrintSettings
+from .windows import _apply_print_ticket_expansion
 
 
 _RESOLUTION = re.compile(r"^resolution:(\d+)x(\d+)$")
@@ -39,6 +41,7 @@ class GDIPrintAdapter:
         win32gui_module=None,
         win32con_module=None,
         imagewin_module=None,
+        borderless_ticket_applier: Callable[[str, object, str], object] | None = None,
     ) -> None:
         try:
             if win32print_module is None:
@@ -63,6 +66,9 @@ class GDIPrintAdapter:
         self._win32gui = win32gui_module
         self._win32con = win32con_module
         self._imagewin = imagewin_module
+        self._borderless_ticket_applier = (
+            borderless_ticket_applier or _apply_print_ticket_expansion
+        )
         self.can_cancel = callable(getattr(self._win32print, "SetAbortProc", None))
         self._lock = threading.Lock()
         self._dc = None
@@ -230,11 +236,26 @@ class GDIPrintAdapter:
         self._close_dc()
 
     def _configured_devmode(self, settings: PrintSettings):
-        if settings.borderless:
+        if settings.borderless and (
+            not settings.borderless_expansion_id
+            or isinstance(settings.borderless_expansion_mm, bool)
+            or not isinstance(settings.borderless_expansion_mm, (int, float))
+            or not math.isfinite(settings.borderless_expansion_mm)
+            or settings.borderless_expansion_mm <= 0
+        ):
             raise AgentError(
-                "PRINTER_SETTINGS_UNAVAILABLE",
-                "The driver's borderless option cannot be applied for this print job.",
-                503,
+                "UNSUPPORTED_BORDERLESS_SETTING",
+                "Select a driver-reported borderless expansion for the selected paper and media.",
+                400,
+            )
+        if not settings.borderless and (
+            settings.borderless_expansion_id is not None
+            or settings.borderless_expansion_mm is not None
+        ):
+            raise AgentError(
+                "UNSUPPORTED_BORDERLESS_SETTING",
+                "A borderless expansion cannot be selected while borderless printing is off.",
+                400,
             )
         try:
             paper_size = int(settings.paper_size_id)
@@ -269,7 +290,11 @@ class GDIPrintAdapter:
                     "The printer driver did not provide settings for this print job.",
                     503,
                 )
-            devmode = copy.copy(current)
+            try:
+                devmode = copy.copy(current)
+            except TypeError:
+                # PyDEVMODEW is returned as a fresh object by GetPrinter and is not copyable.
+                devmode = current
         finally:
             self._win32print.ClosePrinter(printer)
 
@@ -292,7 +317,32 @@ class GDIPrintAdapter:
             devmode.YResolution = y_resolution
             fields |= self._win32con.DM_YRESOLUTION
         devmode.Fields = devmode.Fields | fields
+        if settings.borderless:
+            devmode = self._apply_borderless_ticket(settings, devmode)
         return devmode
+
+    def _apply_borderless_ticket(self, settings: PrintSettings, devmode):
+        try:
+            applied = self._borderless_ticket_applier(
+                settings.printer_name,
+                devmode,
+                settings.borderless_expansion_id,
+            )
+        except AgentError:
+            raise
+        except Exception as error:
+            raise AgentError(
+                "UNSUPPORTED_BORDERLESS_SETTING",
+                "The selected driver could not apply this borderless expansion.",
+                400,
+            ) from error
+        if applied is None:
+            raise AgentError(
+                "UNSUPPORTED_BORDERLESS_SETTING",
+                "The selected driver did not apply this borderless expansion.",
+                400,
+            )
+        return applied
 
     def _close_dc(self) -> None:
         with self._lock:

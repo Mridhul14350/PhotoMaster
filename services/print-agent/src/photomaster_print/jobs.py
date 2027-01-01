@@ -24,7 +24,7 @@ from .models import (
     RenderingIntent,
     SheetLayout,
 )
-from .printers.base import PrinterService
+from .printers.base import PrinterService, borderless_selection_supported
 from .printers.gdi import PrintAdapter
 from .storage import StateStore
 
@@ -224,14 +224,23 @@ class JobService:
             )
             and any(item.id == settings.media_type_id for item in capabilities.media_types)
             and any(item.id == settings.quality_id for item in capabilities.quality_levels)
-            and not settings.borderless
+            and borderless_selection_supported(capabilities, settings)
             and settings.color_owner is ColorOwner.DRIVER
             and ColorOwner.DRIVER in capabilities.color_owners
         )
         if not supported:
+            message = (
+                "Borderless printing or its expansion is not supported for the selected paper and media."
+                if (
+                    settings.borderless
+                    or settings.borderless_expansion_id is not None
+                    or settings.borderless_expansion_mm is not None
+                )
+                else "One or more selected settings are not supported by this printer."
+            )
             raise AgentError(
                 "UNSUPPORTED_PRINT_SETTINGS",
-                "One or more selected settings are not supported by this printer.",
+                message,
                 400,
             )
         return paper.label

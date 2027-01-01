@@ -96,6 +96,12 @@ class PrintOption(JsonModel):
     label: str
     semantic_label: str | None = None
 
+    def to_dict(self) -> dict[str, Any]:
+        result = super().to_dict()
+        if self.semantic_label is None:
+            result.pop("semanticLabel")
+        return result
+
 
 @dataclass
 class PrintSettings(JsonModel):
@@ -110,6 +116,15 @@ class PrintSettings(JsonModel):
     profile_id: str | None
     rendering_intent: RenderingIntent
     color_owner: ColorOwner
+    borderless_expansion_id: str | None = None
+    borderless_expansion_mm: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        result = super().to_dict()
+        if self.borderless_expansion_id is None and self.borderless_expansion_mm is None:
+            result.pop("borderlessExpansionId")
+            result.pop("borderlessExpansionMm")
+        return result
 
 
 @dataclass
@@ -133,6 +148,33 @@ class PrinterCapabilities(JsonModel):
     quality_levels: list[PrintOption]
     supports_borderless: bool
     color_owners: list[ColorOwner]
+    borderless_paper_size_id: str | None = None
+    borderless_media_type_id: str | None = None
+    borderless_expansions: list["BorderlessExpansionOption"] = field(default_factory=list)
+    default_borderless_expansion_id: str | None = None
+    borderless_default: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        result = super().to_dict()
+        if (
+            not self.supports_borderless
+            or self.borderless_paper_size_id is None
+            or self.borderless_media_type_id is None
+            or not self.borderless_expansions
+        ):
+            result.pop("borderlessPaperSizeId")
+            result.pop("borderlessMediaTypeId")
+            result.pop("borderlessExpansions")
+            result.pop("defaultBorderlessExpansionId")
+            result.pop("borderlessDefault")
+        return result
+
+
+@dataclass
+class BorderlessExpansionOption(JsonModel):
+    id: str
+    label: str
+    amount_mm: float | None = None
 
 
 @dataclass
@@ -145,6 +187,14 @@ class PreviewResult(JsonModel):
     soft_proof_applied: bool
     preview_pages: list[str] = field(default_factory=list)
     layout: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        result = super().to_dict()
+        if not self.preview_pages:
+            result.pop("previewPages")
+        if self.layout is None:
+            result.pop("layout")
+        return result
 
 
 @dataclass

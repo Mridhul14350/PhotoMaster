@@ -1,4 +1,9 @@
 export type PrintOption = { id: string; label: string; semanticLabel?: string | null };
+export type BorderlessExpansionOption = {
+  id: string;
+  label: string;
+  amountMm: number | null;
+};
 
 export type ImageMetadata = {
   id: string;
@@ -24,6 +29,8 @@ export type PrintSettings = {
   mediaTypeId: string;
   qualityId: string;
   borderless: boolean;
+  borderlessExpansionId?: string | null;
+  borderlessExpansionMm?: number | null;
   profileId: string | null;
   renderingIntent:
     | "perceptual"
@@ -71,6 +78,11 @@ export type PrinterCapabilities = {
   mediaTypes: PrintOption[];
   qualityLevels: PrintOption[];
   supportsBorderless: boolean;
+  borderlessPaperSizeId?: string | null;
+  borderlessMediaTypeId?: string | null;
+  borderlessExpansions?: BorderlessExpansionOption[];
+  defaultBorderlessExpansionId?: string | null;
+  borderlessDefault?: boolean;
   colorOwners: ("app" | "driver")[];
 };
 

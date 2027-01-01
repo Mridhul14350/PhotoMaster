@@ -81,6 +81,8 @@ class StateStore:
             profile_id=payload["profileId"],
             rendering_intent=RenderingIntent(payload["renderingIntent"]),
             color_owner=ColorOwner(payload["colorOwner"]),
+            borderless_expansion_id=payload.get("borderlessExpansionId"),
+            borderless_expansion_mm=payload.get("borderlessExpansionMm"),
         )
 
     def save_settings(self, printer_name: str, settings: PrintSettings) -> None:

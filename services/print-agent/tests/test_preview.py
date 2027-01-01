@@ -4,6 +4,7 @@ import io
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from unittest import mock
 from pathlib import Path
 from unittest.mock import patch
@@ -206,6 +207,31 @@ class PreviewRendererTests(unittest.TestCase):
             self.assertEqual(preview.getpixel((0, 0)), (0, 0, 255))
         self.assertEqual(result.ppi, 50.8)
         self.assertEqual(self.source.read_bytes(), self.source_bytes)
+
+    def test_borderless_preview_shows_reported_overrun_and_edge_crop(self):
+        source = Image.new("RGB", (20, 20), "red")
+        for coordinate in range(20):
+            source.putpixel((coordinate, 0), (0, 0, 255))
+            source.putpixel((coordinate, 19), (0, 0, 255))
+            source.putpixel((0, coordinate), (0, 0, 255))
+            source.putpixel((19, coordinate), (0, 0, 255))
+        source_path = self.root / "borderless-source.png"
+        source.save(source_path)
+        image_id = self.store.open_image(source_path).id
+        settings = replace(
+            _settings(100, 100, FitMode.STRETCH),
+            borderless=True,
+            borderless_expansion_id="driver-reported",
+            borderless_expansion_mm=15.0,
+        )
+
+        result = self.renderer.render(image_id, settings, False)
+
+        preview_bytes = base64.b64decode(result.preview_data_url.split(",", 1)[1])
+        with Image.open(io.BytesIO(preview_bytes)) as preview:
+            self.assertEqual(preview.getpixel((0, 0)), (255, 0, 0))
+            self.assertEqual(preview.getpixel((preview.width // 2, preview.height // 2)), (255, 0, 0))
+        self.assertTrue(any("15 mm" in warning and "cropped" in warning for warning in result.warnings))
 
     def test_preview_composes_large_paper_at_bounded_resolution(self):
         settings = _settings(1000, 1000)

@@ -2,6 +2,7 @@ import tempfile
 import threading
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -14,6 +15,7 @@ from photomaster_print.imaging.preview import compose_print_page
 from photomaster_print.jobs import JobService
 from photomaster_print.models import (
     ColorOwner,
+    BorderlessExpansionOption,
     FitMode,
     PaperSizeOption,
     PrintJobStatus,
@@ -194,6 +196,36 @@ def _gdi_adapter():
 
 
 class GdiComposerIntegrationTests(unittest.TestCase):
+    def test_job_validator_accepts_only_the_reported_borderless_media_option(self):
+        with tempfile.TemporaryDirectory() as directory:
+            capabilities = replace(
+                GDI_CAPABILITIES,
+                supports_borderless=True,
+                borderless_paper_size_id="119",
+                borderless_media_type_id="1",
+                borderless_expansions=[
+                    BorderlessExpansionOption("driver-expansion", "Middle", 1.0)
+                ],
+            )
+            service = JobService(
+                ImageStore(),
+                FakePrinterService(capabilities),
+                _gdi_adapter()[0],
+                StateStore(Path(directory) / "state.sqlite3"),
+            )
+            settings = replace(
+                GDI_SETTINGS,
+                borderless=True,
+                borderless_expansion_id="driver-expansion",
+                borderless_expansion_mm=1.0,
+            )
+
+            self.assertEqual(service._validate_settings(settings), "Custom photo paper")
+            with self.assertRaises(AgentError) as raised:
+                service._validate_settings(replace(settings, media_type_id="2"))
+
+        self.assertEqual(raised.exception.code, "UNSUPPORTED_PRINT_SETTINGS")
+
     def test_job_submission_uses_shared_composer_at_selected_printer_dpi(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -432,8 +464,8 @@ class GDIPrintAdapterTests(unittest.TestCase):
         self.assertTrue(cancelled.is_set())
         self.assertIn(("end_doc",), ui.context.calls)
         self.assertNotIn(("abort_doc",), ui.context.calls)
-    def test_borderless_is_not_silently_ignored(self):
-        adapter, _, _, _, _, _ = _gdi_adapter()
+    def test_borderless_is_applied_only_when_ticket_supports_it(self):
+        adapter, _, _, gui, _, _ = _gdi_adapter()
         borderless = PrintSettings(
             GDI_SETTINGS.printer_name,
             GDI_SETTINGS.paper_size_id,
@@ -446,12 +478,28 @@ class GDIPrintAdapterTests(unittest.TestCase):
             GDI_SETTINGS.profile_id,
             GDI_SETTINGS.rendering_intent,
             GDI_SETTINGS.color_owner,
+            "pt:reported-expansion",
+            1.0,
         )
+        applied = []
+
+        def apply_ticket(settings, devmode):
+            applied.append((settings, devmode))
+            return devmode
+
+        adapter._apply_borderless_ticket = apply_ticket
+        adapter.get_resolution(borderless)
+
+        self.assertEqual(len(applied), 1)
+        self.assertEqual(applied[0][0], borderless)
+        self.assertIs(applied[0][1], gui.created_with[3])
+
+        unsupported_adapter, _, _, _, _, _ = _gdi_adapter()
 
         with self.assertRaises(AgentError) as raised:
-            adapter.get_resolution(borderless)
+            unsupported_adapter.get_resolution(borderless)
 
-        self.assertEqual(raised.exception.code, "PRINTER_SETTINGS_UNAVAILABLE")
+        self.assertEqual(raised.exception.code, "UNSUPPORTED_BORDERLESS_SETTING")
 
 
 if __name__ == "__main__":

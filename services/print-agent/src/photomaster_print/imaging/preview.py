@@ -241,6 +241,7 @@ class PreviewRenderer:
                         if photo.crop is None
                         else compose_print_page(image, settings, dpi, photo.crop)
                     )
+                page = _apply_borderless_preview_expansion(page, settings, dpi)
                 rendered_pages.append(page)
             else:
                 sources = []
@@ -251,7 +252,10 @@ class PreviewRenderer:
                     if photo.crop is not None:
                         source = source.crop(validate_crop(photo.crop, source.size))
                     sources.append(source)
-                rendered_pages = compose_n_up_pages(sources, settings, dpi, layout, sheet)
+                rendered_pages = [
+                    _apply_borderless_preview_expansion(page, settings, dpi)
+                    for page in compose_n_up_pages(sources, settings, dpi, layout, sheet)
+                ]
         except AgentError:
             raise
         except (OSError, ValueError, TypeError) as error:
@@ -298,16 +302,72 @@ class PreviewRenderer:
             if soft_proof
             else "This preview is not ICC-proofed; color is managed by the printer driver."
         )
+        warnings = [warning]
+        if settings.borderless:
+            warnings.append(
+                f"Borderless preview simulates {settings.borderless_expansion_mm:g} mm "
+                "of image overrun at each paper edge; edge content is cropped at the paper boundary."
+            )
         return PreviewResult(
             preview_data_url=page_data_urls[0],
             ppi=ppi,
             gamut_warnings=[],
-            warnings=[warning],
+            warnings=warnings,
             settings_revision=hashlib.sha256(canonical_settings).hexdigest(),
             soft_proof_applied=False,
             preview_pages=page_data_urls,
             layout=_public_layout(layout) if layout is not None else None,
         )
+
+
+def _apply_borderless_preview_expansion(
+    page: Image.Image,
+    settings: PrintSettings,
+    dpi: tuple[int, int],
+) -> Image.Image:
+    if not settings.borderless:
+        return page
+    amount_mm = settings.borderless_expansion_mm
+    try:
+        valid_amount = (
+            not isinstance(amount_mm, bool)
+            and isinstance(amount_mm, (int, float))
+            and math.isfinite(amount_mm)
+            and amount_mm > 0
+            and math.isfinite(settings.width_mm)
+            and math.isfinite(settings.height_mm)
+            and amount_mm * 2 < min(settings.width_mm, settings.height_mm)
+        )
+    except (TypeError, ValueError, OverflowError):
+        valid_amount = False
+    if not valid_amount:
+        raise AgentError(
+            "UNSUPPORTED_BORDERLESS_SETTING",
+            "A driver-reported physical expansion is required for this preview.",
+            400,
+        )
+    bleed_x = max(1, round(amount_mm / _MM_PER_INCH * dpi[0]))
+    bleed_y = max(1, round(amount_mm / _MM_PER_INCH * dpi[1]))
+    expanded_size = (page.width + 2 * bleed_x, page.height + 2 * bleed_y)
+    if (
+        max(expanded_size) > 2 * _PREVIEW_MAX_EDGE
+        or expanded_size[0] * expanded_size[1] > 4 * _PREVIEW_MAX_EDGE**2
+    ):
+        raise AgentError(
+            "PREVIEW_LAYOUT_TOO_LARGE",
+            "The selected borderless expansion exceeds the supported preview size.",
+            413,
+        )
+    expanded = page.resize(expanded_size, Image.Resampling.LANCZOS)
+    try:
+        trimmed = expanded.crop(
+            (bleed_x, bleed_y, bleed_x + page.width, bleed_y + page.height)
+        )
+        trimmed.info.update(page.info)
+    finally:
+        expanded.close()
+        page.close()
+    return trimmed
 
 
 PHOTO_SIZES = {

@@ -102,6 +102,7 @@ class FakeStateStore:
 class FakePrinters:
     def __init__(self):
         self.calls = []
+        self.saved = []
         self.list_error = False
 
     def list_printers(self):
@@ -120,6 +121,7 @@ class FakePrinters:
 
     def save_settings(self, printer_name, settings):
         self.calls.append(("save_settings", printer_name))
+        self.saved.append(settings)
 
 
 class FakeImages:
@@ -354,6 +356,26 @@ class PrintApiTests(unittest.TestCase):
         self.assertEqual(updated.content, b"")
         self.assertIn(("get_capabilities", SETTINGS.printer_name), self.application.printers.calls)
         self.assertIn(("save_settings", SETTINGS.printer_name), self.application.printers.calls)
+
+    def test_printer_settings_route_parses_reported_borderless_expansion(self):
+        settings = {
+            **SETTINGS.to_dict(),
+            "borderless": True,
+            "borderlessExpansionId": "driver-option",
+            "borderlessExpansionMm": 1.25,
+        }
+
+        response = self.client.put(
+            "/api/printers/Photo%20Lab%20%2F%20Office/settings",
+            headers=self.headers,
+            json=settings,
+        )
+
+        self.assertEqual(response.status_code, 204)
+        parsed = self.application.printers.saved[-1]
+        self.assertTrue(parsed.borderless)
+        self.assertEqual(parsed.borderless_expansion_id, "driver-option")
+        self.assertEqual(parsed.borderless_expansion_mm, 1.25)
 
     def test_malformed_settings_and_job_bodies_are_structured_and_do_not_call_services(self):
         before = list(self.application.service_calls())
