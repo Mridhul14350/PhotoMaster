@@ -45,6 +45,7 @@ export type PrintSettings = {
   colorModeId?: string | null;
   margins?: PageMargins;
   orientationMode?: "auto" | "portrait" | "landscape" | null;
+  copies?: number;
   profileId: string | null;
   renderingIntent:
     | "perceptual"

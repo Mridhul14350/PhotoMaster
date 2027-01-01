@@ -139,6 +139,7 @@ class FakeDevMode:
         self.MediaType = 1
         self.PrintQuality = 300
         self.YResolution = 300
+        self.Copies = 1
         self.Fields = 0
 
 
@@ -151,7 +152,7 @@ class FakeWin32Print:
         return printer_name
 
     def GetPrinter(self, printer, level):
-        return {"pDevMode": self.devmode}
+        return {"pDevMode": self.devmode, "pPortName": "LPT1:"}
 
     def ClosePrinter(self, printer):
         pass
@@ -207,6 +208,8 @@ def _gdi_adapter():
         DM_MEDIATYPE=4,
         DM_PRINTQUALITY=8,
         DM_YRESOLUTION=16,
+        DC_COPIES=20,
+        DM_COPIES=32,
         HORZRES=14,
         VERTRES=15,
         PHYSICALWIDTH=16,
@@ -600,7 +603,8 @@ class GDIPrintAdapterTests(unittest.TestCase):
             | con.DM_ORIENTATION
             | con.DM_MEDIATYPE
             | con.DM_PRINTQUALITY
-            | con.DM_YRESOLUTION,
+            | con.DM_YRESOLUTION
+            | con.DM_COPIES,
         )
         self.assertEqual(ui.context.calls, [])
 
@@ -618,6 +622,42 @@ class GDIPrintAdapterTests(unittest.TestCase):
         )
         self.assertEqual(imagewin.drawn, [(page, 17, (-11, -17, 9, 23))])
         self.assertEqual(progress, [10, 50, 95])
+
+    def test_copy_count_uses_driver_copies_when_the_driver_supports_them(self):
+        adapter, printer, ui, gui, imagewin, con = _gdi_adapter()
+        printer.DeviceCapabilities = lambda *_args: 99
+        settings = replace(GDI_SETTINGS)
+        settings.copies = 3
+
+        adapter.get_resolution(settings)
+        devmode = gui.created_with[3]
+        self.assertEqual(getattr(devmode, "Copies", 1), 3)
+        self.assertTrue(devmode.Fields & con.DM_COPIES)
+
+        page = Image.new("RGB", (20, 40), "blue")
+        adapter.submit_pages([page], settings, lambda _: None, threading.Event())
+
+        self.assertEqual(
+            [call[0] for call in ui.context.calls].count("start_page"),
+            1,
+        )
+        self.assertEqual(imagewin.drawn[0][0], page)
+
+    def test_copy_count_repeats_pages_in_one_document_when_driver_only_supports_one(self):
+        adapter, _, ui, _, imagewin, _ = _gdi_adapter()
+        settings = replace(GDI_SETTINGS)
+        settings.copies = 3
+
+        adapter.get_resolution(settings)
+        page = Image.new("RGB", (20, 40), "blue")
+        adapter.submit_pages([page], settings, lambda _: None, threading.Event())
+
+        names = [call[0] for call in ui.context.calls]
+        self.assertEqual(names.count("start_doc"), 1)
+        self.assertEqual(names.count("end_doc"), 1)
+        self.assertEqual(names.count("start_page"), 3)
+        self.assertEqual(len(imagewin.drawn), 3)
+        self.assertTrue(all(drawn[0] is page for drawn in imagewin.drawn))
 
     def test_submits_multiple_pages_inside_one_gdi_document(self):
         adapter, _, ui, _, imagewin, _ = _gdi_adapter()

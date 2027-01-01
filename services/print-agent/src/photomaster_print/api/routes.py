@@ -22,6 +22,7 @@ from ..models import (
     PrintPhoto,
     SheetLayout,
     RenderingIntent,
+    is_valid_copy_count,
 )
 from ..printers.base import (
     color_mode_selection_supported,
@@ -74,7 +75,15 @@ def _parse_settings(value: Any) -> PrintSettings:
     color_mode_fields = {"colorModeId"}
     margin_fields = {"margins"}
     orientation_fields = {"orientationMode"}
-    optional = expansion_fields | high_speed_fields | color_mode_fields | margin_fields | orientation_fields
+    copies_fields = {"copies"}
+    optional = (
+        expansion_fields
+        | high_speed_fields
+        | color_mode_fields
+        | margin_fields
+        | orientation_fields
+        | copies_fields
+    )
     if not required.issubset(payload) or set(payload) - required - optional:
         raise AgentError("INVALID_PRINT_SETTINGS", message, 400)
 
@@ -95,6 +104,9 @@ def _parse_settings(value: Any) -> PrintSettings:
     ):
         raise AgentError("INVALID_PRINT_SETTINGS", message, 400)
     if not isinstance(payload["borderless"], bool):
+        raise AgentError("INVALID_PRINT_SETTINGS", message, 400)
+    copies = payload.get("copies", 1)
+    if not is_valid_copy_count(copies):
         raise AgentError("INVALID_PRINT_SETTINGS", message, 400)
     high_speed = payload.get("highSpeed")
     if high_speed is not None and not isinstance(high_speed, bool):
@@ -175,6 +187,7 @@ def _parse_settings(value: Any) -> PrintSettings:
         color_mode_id,
         margins,
         orientation_mode,
+        copies,
     )
 
 

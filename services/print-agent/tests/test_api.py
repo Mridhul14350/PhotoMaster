@@ -184,9 +184,11 @@ class FakeJobs:
     def __init__(self):
         self.calls = []
         self.crop_aspect_ratio = None
+        self.settings = None
 
     def create(self, image_id, settings, crop=None, photos=None, sheet=None, crop_aspect_ratio=None):
         self.crop_aspect_ratio = crop_aspect_ratio
+        self.settings = settings
         self.calls.append(("create", image_id, settings, crop, photos, sheet))
         return JOB
 
@@ -253,6 +255,46 @@ class PrintApiTests(unittest.TestCase):
         with self.assertRaises(AgentError) as raised:
             _parse_settings(payload)
         self.assertEqual(raised.exception.code, "INVALID_PRINT_SETTINGS")
+
+    def test_job_route_rejects_copy_counts_outside_one_through_ninety_nine(self):
+        for copies in (0, 100, 1.5, True, "2"):
+            with self.subTest(copies=copies):
+                settings = SETTINGS.to_dict()
+                settings["copies"] = copies
+
+                response = self.client.post(
+                    "/api/print/jobs",
+                    headers=self.headers,
+                    json={"imageId": IMAGE.id, "settings": settings},
+                )
+
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(
+                    response.json()["error"]["code"],
+                    "INVALID_PRINT_SETTINGS",
+                )
+        self.assertFalse(any(call[0] == "create" for call in self.application.jobs.calls))
+
+    def test_job_route_defaults_copies_and_accepts_the_maximum_count(self):
+        response = self.client.post(
+            "/api/print/jobs",
+            headers=self.headers,
+            json={"imageId": IMAGE.id, "settings": SETTINGS.to_dict()},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(getattr(self.application.jobs.settings, "copies", None), 1)
+
+        settings = SETTINGS.to_dict()
+        settings["copies"] = 99
+        response = self.client.post(
+            "/api/print/jobs",
+            headers=self.headers,
+            json={"imageId": IMAGE.id, "settings": settings},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.application.jobs.settings.copies, 99)
 
     def test_health_and_image_metadata_routes_never_disclose_local_paths(self):
         health = self.client.get("/api/health", headers=self.headers)

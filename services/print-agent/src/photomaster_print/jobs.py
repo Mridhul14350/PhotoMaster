@@ -24,6 +24,7 @@ from .models import (
     PrintSettings,
     RenderingIntent,
     SheetLayout,
+    is_valid_copy_count,
 )
 from .printers.base import (
     PrinterService,
@@ -217,6 +218,12 @@ class JobService:
                 pass
 
     def _validate_settings(self, settings: PrintSettings) -> str:
+        if not is_valid_copy_count(settings.copies):
+            raise AgentError(
+                "INVALID_PRINT_SETTINGS",
+                "The number of copies must be a whole number from 1 to 99.",
+                400,
+            )
         try:
             capabilities = self._printer_service.get_capabilities(
                 settings.printer_name,

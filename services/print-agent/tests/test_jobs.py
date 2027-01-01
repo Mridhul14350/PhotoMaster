@@ -146,6 +146,16 @@ class JobServiceTests(unittest.TestCase):
             [(SETTINGS.paper_size_id, SETTINGS.media_type_id)],
         )
 
+    def test_job_service_rejects_copy_counts_outside_one_through_ninety_nine(self):
+        settings = replace(SETTINGS)
+        settings.copies = 100
+
+        with self.assertRaises(AgentError) as raised:
+            self.service.create(self.image_id, settings)
+
+        self.assertEqual(raised.exception.code, "INVALID_PRINT_SETTINGS")
+        self.assertFalse(self.adapter.submit_entered.is_set())
+
     def wait_for_terminal_cleanup(self, job_id):
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:

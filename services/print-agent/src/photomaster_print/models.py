@@ -57,6 +57,10 @@ def _serialize(value: Any) -> Any:
     return value
 
 
+def is_valid_copy_count(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 99
+
+
 class JsonModel:
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -137,6 +141,7 @@ class PrintSettings(JsonModel):
     color_mode_id: str | None = None
     margins: PageMargins = field(default_factory=PageMargins)
     orientation_mode: OrientationMode | None = None
+    copies: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         result = super().to_dict()

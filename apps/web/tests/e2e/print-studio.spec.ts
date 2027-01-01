@@ -1244,6 +1244,35 @@ test("Auto orientation follows the selected photo and is sent with the print job
   expect(JSON.parse(printRequest.postData() ?? "{}").settings.orientationMode).toBe("auto");
 });
 
+test("copy count is visible in the preview and sent with the print job", async ({ page }) => {
+  const requests = await fakeLoopback(page, { previewDelayMs: 250 });
+  await page.goto("/print-studio/");
+  await connectWithConfiguredAgent(page);
+  await choosePhotos(page, {
+    name: "copies-photo.jpg",
+    mimeType: "image/jpeg",
+    buffer: Buffer.from("synthetic image bytes"),
+  });
+
+  const copies = page.getByLabel("Copies", { exact: true });
+  const previewCopies = page.getByLabel("Preview copy count");
+  await expect(copies).toHaveValue("1");
+  await expect(previewCopies).toHaveText("1 copy");
+
+  await copies.fill("3");
+  await expect(page.getByText(/preview updating/i)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Print photos one per page" })).toBeDisabled();
+  await expect(previewCopies).toHaveText("3 copies");
+
+  const printRequestPromise = page.waitForRequest((request) =>
+    new URL(request.url()).pathname === "/api/print/jobs" && request.method() === "POST"
+  );
+  await page.getByRole("button", { name: "Print photos one per page" }).click();
+  const printRequest = await printRequestPromise;
+  expect(JSON.parse(printRequest.postData() ?? "{}").settings.copies).toBe(3);
+  expect(requests.some((request) => request.url.endsWith("/preview"))).toBe(true);
+});
+
 test("upload failure pauses later selected photos until Continue uploads them", async ({ page }) => {
   const requests = await fakeLoopback(page, { failedUploads: ["first.jpg"] });
   await page.goto("/print-studio/");

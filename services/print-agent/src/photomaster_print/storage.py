@@ -17,6 +17,7 @@ from .models import (
     PageMargins,
     PrintSettings,
     RenderingIntent,
+    is_valid_copy_count,
 )
 
 
@@ -71,6 +72,13 @@ class StateStore:
             return None
 
         payload = json.loads(row[0])
+        copies = payload.get("copies", 1)
+        if not is_valid_copy_count(copies):
+            raise AgentError(
+                "INVALID_PRINT_SETTINGS",
+                "The saved number of copies must be a whole number from 1 to 99.",
+                400,
+            )
         margin_payload = payload.get("margins")
         if "margins" not in payload:
             margins = PageMargins()
@@ -107,6 +115,7 @@ class StateStore:
                 if payload.get("orientationMode") is not None
                 else None
             ),
+            copies=copies,
         )
 
     def save_settings(self, printer_name: str, settings: PrintSettings) -> None:

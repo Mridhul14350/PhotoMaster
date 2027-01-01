@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -45,10 +46,29 @@ class StateStoreTests(unittest.TestCase):
 
     def test_settings_round_trip_by_exact_printer_name(self):
         expected = settings()
+        expected.copies = 4
         self.store.save_settings(expected.printer_name, expected)
 
         self.assertEqual(self.store.get_settings(expected.printer_name), expected)
         self.assertIsNone(self.store.get_settings("photo printer"))
+
+    def test_legacy_saved_settings_default_to_one_copy(self):
+        saved = settings()
+        self.store.save_settings(saved.printer_name, saved)
+        with closing(sqlite3.connect(self.database)) as connection:
+            row = connection.execute(
+                "SELECT settings_json FROM printer_settings WHERE printer_name = ?",
+                (saved.printer_name,),
+            ).fetchone()
+            payload = json.loads(row[0])
+            payload.pop("copies")
+            connection.execute(
+                "UPDATE printer_settings SET settings_json = ? WHERE printer_name = ?",
+                (json.dumps(payload), saved.printer_name),
+            )
+            connection.commit()
+
+        self.assertEqual(self.store.get_settings(saved.printer_name).copies, 1)
 
     def test_print_logs_keep_append_order(self):
         entries = [

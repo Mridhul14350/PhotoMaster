@@ -1537,6 +1537,11 @@ export function PrintStudio() {
               {" "}the preview shows edge content cropped at the paper boundary.
             </p>
           )}
+          {settings && (
+            <p className="print-muted-copy" role="note" aria-label="Preview copy count">
+              {settings.copies ?? 1} {(settings.copies ?? 1) === 1 ? "copy" : "copies"}
+            </p>
+          )}
           {preview?.gamutWarnings.length ? (
             <ul className="print-warning-list" aria-label="Out-of-gamut warnings">
               {preview.gamutWarnings.map((warning) => <li key={warning}>{warning}</li>)}
@@ -1661,6 +1666,19 @@ export function PrintStudio() {
                 <option value="portrait">Portrait</option>
                 <option value="landscape">Landscape</option>
               </select>
+            </label>
+
+            <label className="print-field">
+              <span>Copies</span>
+              <input
+                type="number"
+                min="1"
+                max="99"
+                step="1"
+                value={settings?.copies ?? 1}
+                onChange={(event) => updateSettings({ copies: Number(event.target.value) })}
+                aria-label="Copies"
+              />
             </label>
 
             <div className="print-field-pair">

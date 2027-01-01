@@ -38,6 +38,26 @@ _EXPANSION_AMOUNT = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*mm\s*$", re.IGNORECASE)
 _PAGE_OUTPUT_COLOR = (_PRINT_SCHEMA_KEYWORDS, "PageOutputColor")
 
 
+def _driver_copy_limit(
+    api,
+    constants,
+    printer_name: str,
+    port_name: str | None,
+    devmode,
+) -> int | None:
+    getter = getattr(api, "DeviceCapabilities", None)
+    capability = getattr(constants, "DC_COPIES", None)
+    if not callable(getter) or capability is None or not port_name:
+        return None
+    try:
+        value = getter(printer_name, port_name, capability, None, devmode)
+    except Exception:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return None
+    return value
+
+
 def _query_print_capabilities_xml(
     printer_name: str,
     context_devmode=None,

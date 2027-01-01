@@ -15,6 +15,7 @@ from .windows import (
     _apply_print_ticket_color_mode,
     _apply_print_ticket_expansion,
     _apply_print_ticket_high_speed,
+    _driver_copy_limit,
 )
 
 
@@ -84,6 +85,7 @@ class GDIPrintAdapter:
         self.can_cancel = callable(getattr(self._win32print, "SetAbortProc", None))
         self._lock = threading.Lock()
         self._dc = None
+        self._native_copies_applied = False
 
     def get_resolution(self, settings: PrintSettings) -> tuple[int, int]:
         self._close_dc()
@@ -224,10 +226,13 @@ class GDIPrintAdapter:
             dc.StartDoc("PhotoMaster print job")
             document_started = True
             progress(10)
-            for index, page in enumerate(pages):
+            page_copies = 1 if self._native_copies_applied else settings.copies
+            total_pages = len(pages) * page_copies
+            for index in range(total_pages):
+                page = pages[index % len(pages)]
                 abort_if_cancelled()
                 dc.StartPage()
-                progress(50 if len(pages) == 1 else 10 + round(80 * index / len(pages)))
+                progress(50 if total_pages == 1 else 10 + round(80 * index / total_pages))
                 abort_if_cancelled()
                 dib = self._imagewin.Dib(page)
                 # Printer DC coordinates start at the printable origin, not physical page origin.
@@ -243,9 +248,9 @@ class GDIPrintAdapter:
                 abort_if_cancelled()
                 dc.EndPage()
                 abort_if_cancelled()
-                progress(95 if len(pages) == 1 else 10 + round(80 * (index + 1) / len(pages)))
+                progress(95 if total_pages == 1 else 10 + round(80 * (index + 1) / total_pages))
             dc.EndDoc()
-            if len(pages) > 1:
+            if total_pages > 1:
                 progress(95)
             document_started = False
         except Exception as error:
@@ -337,7 +342,8 @@ class GDIPrintAdapter:
 
         printer = self._win32print.OpenPrinter(settings.printer_name)
         try:
-            current = self._win32print.GetPrinter(printer, 2).get("pDevMode")
+            printer_info = self._win32print.GetPrinter(printer, 2)
+            current = printer_info.get("pDevMode")
             if current is None:
                 raise AgentError(
                     "PRINTER_SETTINGS_UNAVAILABLE",
@@ -418,6 +424,21 @@ class GDIPrintAdapter:
                     "The selected color mode is not supported for this paper and media.",
                     400,
                 ) from error
+        self._native_copies_applied = False
+        copy_flag = getattr(self._win32con, "DM_COPIES", None)
+        if copy_flag is not None and hasattr(devmode, "Copies"):
+            copy_limit = _driver_copy_limit(
+                self._win32print,
+                self._win32con,
+                settings.printer_name,
+                printer_info.get("pPortName"),
+                devmode,
+            )
+            self._native_copies_applied = (
+                copy_limit is not None and copy_limit >= settings.copies
+            )
+            devmode.Copies = settings.copies if self._native_copies_applied else 1
+            devmode.Fields = devmode.Fields | copy_flag
         return devmode
 
     def _apply_borderless_ticket(self, settings: PrintSettings, devmode):
