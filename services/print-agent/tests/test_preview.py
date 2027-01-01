@@ -275,18 +275,38 @@ class PreviewRendererTests(unittest.TestCase):
         self.assertTrue(any("ICC" in warning and "driver" in warning for warning in result.warnings))
         self.assertEqual(result.gamut_warnings, [])
 
-    def test_settings_revision_is_sha256_of_canonical_settings_json(self):
+    def test_preview_revision_covers_effective_settings(self):
         settings = _settings()
+        result = self.renderer.render(self.image_id, settings, False)
+        revision_value = {
+            "settings": settings.to_dict(),
+            "photos": [{"imageId": self.image_id, "crop": None}],
+            "sheet": None,
+            "softProof": False,
+        }
         canonical = json.dumps(
-            settings.to_dict(),
+            revision_value,
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=False,
         ).encode("utf-8")
 
-        result = self.renderer.render(self.image_id, settings, False)
-
         self.assertEqual(result.settings_revision, hashlib.sha256(canonical).hexdigest())
+
+        other_source = self.root / "other.png"
+        Image.new("RGB", (300, 400), "red").save(other_source)
+        other_image_id = self.store.open_image(other_source).id
+        revisions = (
+            self.renderer.render(other_image_id, settings, False).settings_revision,
+            self.renderer.render(
+                self.image_id, replace(settings, fit_mode=FitMode.FILL), False
+            ).settings_revision,
+            self.renderer.render(
+                self.image_id, settings, False, CropRect(10, 20, 200, 250)
+            ).settings_revision,
+            self.renderer.render(self.image_id, settings, True).settings_revision,
+        )
+        self.assertTrue(all(revision != result.settings_revision for revision in revisions))
 
     def test_preview_serialization_does_not_expose_source_path_or_source_bytes(self):
         result = self.renderer.render(self.image_id, _settings(), False)

@@ -40,8 +40,12 @@ type BatchPhoto = {
   error: string;
 };
 
-const previewKey = (settings: PrintSettings, softProof: boolean, crop: CropRect | null) =>
-  JSON.stringify({ settings, softProof, crop });
+const previewKey = (
+  imageId: string,
+  settings: PrintSettings,
+  softProof: boolean,
+  crop: CropRect | null,
+) => JSON.stringify({ imageId, settings, softProof, crop });
 const capabilityContextKey = (settings: PrintSettings) =>
   JSON.stringify([settings.printerName, settings.paperSizeId, settings.mediaTypeId]);
 const hasSupportedBorderlessSelection = (
@@ -346,7 +350,7 @@ export function PrintStudio() {
     let active = true;
     const signature = outputMode === "n-up"
       ? currentSheetPreviewKey
-      : previewKey(settings, softProof, activeCrop);
+      : previewKey(image.id, settings, softProof, activeCrop);
     setPreviewPending(true);
     setPreviewError("");
     const rendering = outputMode === "n-up"
@@ -692,7 +696,7 @@ export function PrintStudio() {
     previewSettingsKey === (
       outputMode === "n-up"
         ? currentSheetPreviewKey
-        : previewKey(settings, softProof, activeCrop)
+        : previewKey(image?.id ?? "", settings, softProof, activeCrop)
     );
   const capabilitiesMatchSettings = !!(
     settings &&

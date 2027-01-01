@@ -275,22 +275,15 @@ class PreviewRenderer:
                 "data:image/png;base64," + base64.b64encode(output.getvalue()).decode("ascii")
             )
 
-        revision_value = (
-            {
-                "settings": settings.to_dict(),
-                "photos": [
-                    {"imageId": photo.image_id, "crop": photo.crop.to_dict() if photo.crop else None}
-                    for photo in photos
-                ],
-                "sheet": sheet.to_dict(),
-            }
-            if sheet is not None
-            else (
-                {"settings": settings.to_dict(), "crop": photos[0].crop.to_dict()}
-                if photos[0].crop is not None
-                else settings.to_dict()
-            )
-        )
+        revision_value = {
+            "settings": settings.to_dict(),
+            "photos": [
+                {"imageId": photo.image_id, "crop": photo.crop.to_dict() if photo.crop else None}
+                for photo in photos
+            ],
+            "sheet": sheet.to_dict() if sheet is not None else None,
+            "softProof": soft_proof,
+        }
         canonical_settings = json.dumps(
             revision_value,
             sort_keys=True,

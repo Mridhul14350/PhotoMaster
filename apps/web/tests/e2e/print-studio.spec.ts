@@ -24,6 +24,7 @@ const SETTINGS = {
 type FakeOptions = {
   failRequests?: number;
   previewDelayMs?: number;
+  failedPreviewImageId?: string;
   failedUploads?: string[];
   failedJobs?: number[];
   pendingJobs?: boolean;
@@ -304,6 +305,20 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
         }),
       });
     } else if (url.pathname.endsWith("/preview") && method === "POST") {
+      if (
+        options.failedPreviewImageId &&
+        url.pathname === `/api/images/${options.failedPreviewImageId}/preview`
+      ) {
+        await route.fulfill({
+          status: 503,
+          headers: cors,
+          contentType: "application/json",
+          body: JSON.stringify({
+            error: { code: "PREVIEW_UNAVAILABLE", message: "Synthetic preview failure." },
+          }),
+        });
+        return;
+      }
       if (options.previewDelayMs) {
         await new Promise((resolve) => setTimeout(resolve, options.previewDelayMs));
       }
@@ -815,6 +830,7 @@ test("N-up uses an explicit existing size and submits the ordered preview crops 
   await page.getByLabel("Photos per page").fill("1");
   await expect(page.getByRole("button", { name: "Print N-up sheet" })).toBeEnabled();
   await expect(page.getByRole("navigation", { name: "N-up preview pages" })).toContainText("Page 1 of 2");
+  await expect(page.getByText(/2 page\(s\)/)).toBeVisible();
   await page.getByRole("button", { name: "Next page" }).click();
   await expect(page.locator(".print-paper img")).toHaveAttribute("alt", "N-up print preview, page 2");
 
@@ -1035,6 +1051,26 @@ test("print readiness requires a current preview and supported settings", async 
     softProof: false,
     crop: { x: 0, y: 0, width: 1200, height: 1800 },
   });
+});
+
+test("a failed preview after selecting another photo cannot reuse the previous preview", async ({ page }) => {
+  const requests = await fakeLoopback(page, { failedPreviewImageId: "synthetic-image-2" });
+  await page.goto("/print-studio/");
+  await connectWithConfiguredAgent(page);
+  await choosePhotos(page, [
+    { name: "first.jpg", mimeType: "image/jpeg", buffer: Buffer.from("first photo") },
+    { name: "second.jpg", mimeType: "image/jpeg", buffer: Buffer.from("second photo") },
+  ]);
+  await expect(page.locator(".print-batch-status")).toHaveText(["ready", "ready"]);
+
+  const printButton = page.getByRole("button", { name: "Print photos one per page" });
+  await expect(printButton).toBeEnabled();
+  await page.locator(".print-batch li").nth(1).locator(".print-batch-photo").click();
+  await expect(page.getByRole("alert")).toContainText("Synthetic preview failure.");
+  await expect(printButton).toBeDisabled();
+  expect(requests.some((request) =>
+    request.url === "/api/images/synthetic-image-2/preview",
+  )).toBe(true);
 });
 
 test("paper orientation updates the preview and dimensions sent to print", async ({ page }) => {
