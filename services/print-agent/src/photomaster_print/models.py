@@ -24,6 +24,12 @@ class ColorOwner(str, Enum):
     DRIVER = "driver"
 
 
+class OrientationMode(str, Enum):
+    AUTO = "auto"
+    PORTRAIT = "portrait"
+    LANDSCAPE = "landscape"
+
+
 class PrintJobStatus(str, Enum):
     QUEUED = "queued"
     PRINTING = "printing"
@@ -129,6 +135,7 @@ class PrintSettings(JsonModel):
     high_speed: bool | None = None
     color_mode_id: str | None = None
     margins: PageMargins = field(default_factory=PageMargins)
+    orientation_mode: OrientationMode | None = None
 
     def to_dict(self) -> dict[str, Any]:
         result = super().to_dict()
@@ -139,6 +146,8 @@ class PrintSettings(JsonModel):
             result.pop("highSpeed")
         if self.color_mode_id is None:
             result.pop("colorModeId")
+        if self.orientation_mode is None:
+            result.pop("orientationMode")
         return result
 
 

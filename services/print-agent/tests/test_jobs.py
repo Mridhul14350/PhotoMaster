@@ -15,6 +15,7 @@ from photomaster_print.models import (
     ColorModeCapability,
     CropRect,
     FitMode,
+    OrientationMode,
     PaperSizeOption,
     PrintJobStatus,
     PrintOption,
@@ -234,6 +235,21 @@ class JobServiceTests(unittest.TestCase):
         self.assertEqual(completed.status, PrintJobStatus.COMPLETED)
         self.assertEqual(self.adapter.submitted[0][1].width_mm, SETTINGS.width_mm)
         self.assertEqual(self.adapter.submitted[0][1].height_mm, SETTINGS.height_mm)
+
+    def test_auto_orientation_is_resolved_before_driver_submission(self):
+        landscape_path = Path(self.temp_dir.name) / "landscape.png"
+        Image.new("RGB", (30, 20), "blue").save(landscape_path)
+        landscape_id = self.images.open_image(landscape_path).id
+        automatic = replace(SETTINGS, orientation_mode=OrientationMode.AUTO)
+
+        queued = self.service.create(landscape_id, automatic)
+        completed = self.wait_for_status(queued.id, PrintJobStatus.COMPLETED)
+
+        self.assertEqual(completed.status, PrintJobStatus.COMPLETED)
+        submitted_page, submitted_settings = self.adapter.submitted[0]
+        self.assertEqual((submitted_settings.width_mm, submitted_settings.height_mm), (152.4, 101.6))
+        self.assertIs(submitted_settings.orientation_mode, OrientationMode.LANDSCAPE)
+        self.assertEqual(submitted_page.size, (1524, 1016))
 
     def test_n_up_job_rejects_batches_over_render_pixel_budget(self):
         self.adapter.submit_pages = lambda *args: self.fail("oversized batch reached the adapter")

@@ -38,6 +38,7 @@ type FakeOptions = {
   monochromeOnly?: boolean;
   contextualColorMode?: boolean;
   initialColorModeId?: string;
+  landscapePhoto?: boolean;
   secondPrinterColorModeId?: string;
   failedSettingsSaves?: number[];
   settingsSaveDelayMs?: number;
@@ -298,8 +299,8 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
         body: JSON.stringify({
           id: imageId,
           fileName: "synthetic-photo.svg",
-          widthPx: 1200,
-          heightPx: 1800,
+          widthPx: options.landscapePhoto ? 1800 : 1200,
+          heightPx: options.landscapePhoto ? 1200 : 1800,
           colorMode: "RGB",
           bitDepth: 8,
           embeddedProfileName: null,
@@ -1170,6 +1171,35 @@ test("paper orientation updates the preview and dimensions sent to print", async
     widthMm: 152.4,
     heightMm: 101.6,
   });
+});
+
+test("Auto orientation follows the selected photo and is sent with the print job", async ({ page }) => {
+  const requests = await fakeLoopback(page, { landscapePhoto: true });
+  await page.goto("/print-studio/");
+  await connectWithConfiguredAgent(page);
+  await choosePhotos(page, {
+    name: "landscape-photo.jpg",
+    mimeType: "image/jpeg",
+    buffer: Buffer.from("synthetic landscape image"),
+  });
+  await expect(page.getByRole("img", { name: /print preview/i })).toBeVisible();
+
+  const orientation = page.getByLabel("Paper orientation");
+  await orientation.selectOption("auto");
+  await expect(orientation).toHaveValue("auto");
+  await expect.poll(() => requests.filter((request) => request.url.endsWith("/preview")).length)
+    .toBe(2);
+  await expect.poll(async () => page.locator(".print-paper").evaluate((paper) => {
+    const bounds = paper.getBoundingClientRect();
+    return bounds.width / bounds.height;
+  })).toBeGreaterThan(1);
+
+  const printRequestPromise = page.waitForRequest((request) =>
+    new URL(request.url()).pathname === "/api/print/jobs" && request.method() === "POST"
+  );
+  await page.getByRole("button", { name: "Print photos one per page" }).click();
+  const printRequest = await printRequestPromise;
+  expect(JSON.parse(printRequest.postData() ?? "{}").settings.orientationMode).toBe("auto");
 });
 
 test("upload failure pauses later selected photos until Continue uploads them", async ({ page }) => {

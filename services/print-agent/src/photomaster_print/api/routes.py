@@ -16,6 +16,7 @@ from ..models import (
     ColorOwner,
     CropRect,
     FitMode,
+    OrientationMode,
     PageMargins,
     PrintSettings,
     PrintPhoto,
@@ -72,7 +73,8 @@ def _parse_settings(value: Any) -> PrintSettings:
     high_speed_fields = {"highSpeed"}
     color_mode_fields = {"colorModeId"}
     margin_fields = {"margins"}
-    optional = expansion_fields | high_speed_fields | color_mode_fields | margin_fields
+    orientation_fields = {"orientationMode"}
+    optional = expansion_fields | high_speed_fields | color_mode_fields | margin_fields | orientation_fields
     if not required.issubset(payload) or set(payload) - required - optional:
         raise AgentError("INVALID_PRINT_SETTINGS", message, 400)
 
@@ -125,6 +127,11 @@ def _parse_settings(value: Any) -> PrintSettings:
         fit_mode = FitMode(payload["fitMode"])
         rendering_intent = RenderingIntent(payload["renderingIntent"])
         color_owner = ColorOwner(payload["colorOwner"])
+        orientation_mode = (
+            OrientationMode(payload["orientationMode"])
+            if payload.get("orientationMode") is not None
+            else None
+        )
     except (TypeError, ValueError):
         raise AgentError("INVALID_PRINT_SETTINGS", message, 400) from None
     margin_payload = payload.get("margins")
@@ -167,6 +174,7 @@ def _parse_settings(value: Any) -> PrintSettings:
         high_speed,
         color_mode_id,
         margins,
+        orientation_mode,
     )
 
 
@@ -334,7 +342,13 @@ def create_router(application: AgentApplication) -> APIRouter:
             settings = _parse_settings(payload["settings"])
             sheet = _parse_sheet(payload["sheet"])
             await _validate_preview_settings(application, settings)
-            hard_margins = await _get_hard_margins(application, settings)
+            effective_settings = await run_in_threadpool(
+                application.previews.resolve_settings_for_sheet,
+                settings,
+                sheet,
+                len(photos),
+            )
+            hard_margins = await _get_hard_margins(application, effective_settings)
             result = await run_in_threadpool(
                 application.previews.render_sheet,
                 photos,
@@ -352,7 +366,13 @@ def create_router(application: AgentApplication) -> APIRouter:
         settings = _parse_settings(payload["settings"])
         crop = _parse_crop(payload.get("crop"))
         await _validate_preview_settings(application, settings)
-        hard_margins = await _get_hard_margins(application, settings)
+        effective_settings = await run_in_threadpool(
+            application.previews.resolve_settings_for_image,
+            image_id,
+            settings,
+            crop,
+        )
+        hard_margins = await _get_hard_margins(application, effective_settings)
         preview_arguments = (image_id, settings, payload["softProof"])
         result = await run_in_threadpool(
             application.previews.render,

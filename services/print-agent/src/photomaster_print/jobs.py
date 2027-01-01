@@ -95,24 +95,19 @@ class JobService:
             file_names.append(metadata.file_name)
 
         if sheet is not None:
-            photo_width_mm, photo_height_mm = preview.get_photo_size(sheet.photo_size_id)
-            layout = preview.calculate_n_up_layout(
-                paper_width_mm=settings.width_mm,
-                paper_height_mm=settings.height_mm,
-                paper_size_id=settings.paper_size_id,
-                photo_width_mm=photo_width_mm,
-                photo_height_mm=photo_height_mm,
-                photo_count=len(selected_photos),
-                photos_per_sheet=sheet.photos_per_page,
-                orientation="landscape" if settings.width_mm > settings.height_mm else "portrait",
-                margins=settings.margins,
-            )
-            settings = replace(settings, width_mm=layout["width_mm"], height_mm=layout["height_mm"])
+            settings, layout = preview.resolve_sheet_settings(settings, sheet, len(selected_photos))
             if layout["pages"] > 1 and not callable(getattr(self._adapter, "submit_pages", None)):
                 raise AgentError(
                     "MULTIPAGE_PRINT_UNAVAILABLE",
                     "The selected print adapter cannot submit a multi-page sheet job.",
                     503,
+                )
+        else:
+            with Image.open(image_paths[0]) as source:
+                settings = preview.resolve_orientation_settings(
+                    ImageOps.exif_transpose(source).size,
+                    settings,
+                    crop,
                 )
         paper_name = self._validate_settings(settings)
         job_id = uuid.uuid4().hex

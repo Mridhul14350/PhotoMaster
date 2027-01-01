@@ -18,6 +18,7 @@ from photomaster_print.models import (
     ColorOwner,
     CropRect,
     FitMode,
+    OrientationMode,
     PageMargins,
     PrintSettings,
     RenderingIntent,
@@ -41,6 +42,35 @@ def _settings(width_mm=100, height_mm=150, fit_mode=FitMode.FIT):
 
 
 class PrintPageCompositionTests(unittest.TestCase):
+    def test_auto_orientation_uses_best_fit_and_manual_modes_override_it(self):
+        automatic = replace(_settings(), orientation_mode=OrientationMode.AUTO)
+
+        landscape = compose_print_page(Image.new("RGB", (300, 100)), automatic, (25.4, 25.4))
+        portrait = compose_print_page(Image.new("RGB", (100, 300)), automatic, (25.4, 25.4))
+        tied = compose_print_page(Image.new("RGB", (100, 100)), automatic, (25.4, 25.4))
+        manual = compose_print_page(
+            Image.new("RGB", (300, 100)),
+            replace(automatic, orientation_mode=OrientationMode.PORTRAIT),
+            (25.4, 25.4),
+        )
+
+        self.assertEqual(landscape.size, (150, 100))
+        self.assertEqual(portrait.size, (100, 150))
+        self.assertEqual(tied.size, (100, 150))
+        self.assertEqual(manual.size, (100, 150))
+
+    def test_auto_orientation_rejects_margins_that_leave_no_candidate_printable_area(self):
+        settings = replace(
+            _settings(),
+            orientation_mode=OrientationMode.AUTO,
+            margins=PageMargins(top_mm=110),
+        )
+
+        with self.assertRaises(AgentError) as raised:
+            compose_print_page(Image.new("RGB", (100, 100)), settings, (25.4, 25.4))
+
+        self.assertEqual(raised.exception.code, "INVALID_PRINT_SETTINGS")
+
     def test_margins_inset_the_content_area_and_keep_the_image_centered(self):
         settings = replace(
             _settings(100, 100),

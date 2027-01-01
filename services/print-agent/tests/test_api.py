@@ -30,6 +30,8 @@ from photomaster_print.models import (
     RenderingIntent,
     SheetLayout,
 )
+from photomaster_print.models import OrientationMode
+from photomaster_print.api.routes import _parse_settings
 
 
 ORIGIN = "https://photomaster.example"
@@ -151,6 +153,12 @@ class FakePreviews:
         self.calls = []
         self.hard_margins_mm = None
 
+    def resolve_settings_for_image(self, image_id, settings, crop=None):
+        return settings
+
+    def resolve_settings_for_sheet(self, settings, sheet, photo_count):
+        return settings
+
     def render(self, image_id, settings, soft_proof, crop=None, hard_margins_mm=None):
         self.hard_margins_mm = hard_margins_mm
         self.calls.append(("render", image_id, settings, soft_proof, crop))
@@ -222,6 +230,17 @@ class PrintApiTests(unittest.TestCase):
             headers=self.headers,
         )
         self.assertEqual(response.status_code, 404)
+
+    def test_settings_accept_only_supported_orientation_modes(self):
+        payload = SETTINGS.to_dict()
+        payload["orientationMode"] = "auto"
+
+        self.assertEqual(_parse_settings(payload).orientation_mode, OrientationMode.AUTO)
+
+        payload["orientationMode"] = "sideways"
+        with self.assertRaises(AgentError) as raised:
+            _parse_settings(payload)
+        self.assertEqual(raised.exception.code, "INVALID_PRINT_SETTINGS")
 
     def test_health_and_image_metadata_routes_never_disclose_local_paths(self):
         health = self.client.get("/api/health", headers=self.headers)
@@ -780,6 +799,9 @@ class PrintApiConcurrencyTests(unittest.TestCase):
         release_preview = threading.Event()
 
         class BlockingPreviews:
+            def resolve_settings_for_image(self, image_id, settings, crop=None):
+                return settings
+
             def render(self, image_id, settings, soft_proof):
                 preview_started.set()
                 release_preview.wait()

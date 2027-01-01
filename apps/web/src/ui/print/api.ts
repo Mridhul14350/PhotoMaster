@@ -180,6 +180,13 @@ function isPrintSettings(value: unknown): value is PrintSettings {
     ) &&
     (value.colorOwner === "app" || value.colorOwner === "driver") &&
     (
+      value.orientationMode === undefined ||
+      value.orientationMode === null ||
+      value.orientationMode === "auto" ||
+      value.orientationMode === "portrait" ||
+      value.orientationMode === "landscape"
+    ) &&
+    (
       value.colorModeId === undefined ||
       value.colorModeId === null ||
       (isString(value.colorModeId) && value.colorModeId.length > 0)

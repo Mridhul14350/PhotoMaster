@@ -19,6 +19,7 @@ from photomaster_print.models import (
     ColorOwner,
     BorderlessExpansionOption,
     FitMode,
+    OrientationMode,
     PageMargins,
     PaperSizeOption,
     PrintJobStatus,
@@ -420,7 +421,10 @@ class GdiComposerIntegrationTests(unittest.TestCase):
             job = service.get(queued.id)
             self.assertEqual(job.status, PrintJobStatus.COMPLETED)
             composer.assert_called_once()
-            self.assertEqual(composer.call_args.args[1], GDI_SETTINGS)
+            self.assertEqual(
+                composer.call_args.args[1],
+                replace(GDI_SETTINGS, orientation_mode=OrientationMode.PORTRAIT),
+            )
             self.assertEqual(composer.call_args.args[2], (300, 600))
             self.assertEqual(len(imagewin.drawn), 1)
             submitted_page, hdc, target = imagewin.drawn[0]
@@ -513,6 +517,28 @@ class GdiComposerIntegrationTests(unittest.TestCase):
 
 
 class GDIPrintAdapterTests(unittest.TestCase):
+    def test_explicit_orientation_mode_sets_the_driver_devmode(self):
+        adapter, _, _, gui, _, con = _gdi_adapter()
+        settings = replace(
+            GDI_SETTINGS,
+            width_mm=50.8,
+            height_mm=25.4,
+            orientation_mode=OrientationMode.PORTRAIT,
+        )
+
+        adapter.get_resolution(settings)
+
+        self.assertEqual(gui.created_with[3].Orientation, con.DMORIENT_PORTRAIT)
+
+    def test_unresolved_auto_orientation_is_rejected_by_the_driver_adapter(self):
+        adapter, _, _, _, _, _ = _gdi_adapter()
+        settings = replace(GDI_SETTINGS, orientation_mode=OrientationMode.AUTO)
+
+        with self.assertRaises(AgentError) as raised:
+            adapter.get_resolution(settings)
+
+        self.assertEqual(raised.exception.code, "INVALID_PRINT_SETTINGS")
+
     def test_reports_driver_hard_margins_in_millimetres(self):
         adapter, _, ui, _, _, _ = _gdi_adapter()
 

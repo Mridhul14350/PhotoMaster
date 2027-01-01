@@ -10,7 +10,7 @@ from typing import Protocol
 from PIL import Image
 
 from ..errors import AgentError
-from ..models import PageMargins, PrintSettings
+from ..models import OrientationMode, PageMargins, PrintSettings
 from .windows import (
     _apply_print_ticket_color_mode,
     _apply_print_ticket_expansion,
@@ -284,6 +284,12 @@ class GDIPrintAdapter:
         self._close_dc()
 
     def _configured_devmode(self, settings: PrintSettings):
+        if settings.orientation_mode is OrientationMode.AUTO:
+            raise AgentError(
+                "INVALID_PRINT_SETTINGS",
+                "Automatic paper orientation must be resolved from the photo before printing.",
+                400,
+            )
         if settings.borderless and (
             not settings.borderless_expansion_id
             or isinstance(settings.borderless_expansion_mm, bool)
@@ -346,7 +352,11 @@ class GDIPrintAdapter:
         finally:
             self._win32print.ClosePrinter(printer)
 
-        landscape = settings.width_mm > settings.height_mm
+        landscape = (
+            settings.orientation_mode is OrientationMode.LANDSCAPE
+            if settings.orientation_mode is not None
+            else settings.width_mm > settings.height_mm
+        )
         devmode.PaperSize = paper_size
         devmode.Orientation = (
             self._win32con.DMORIENT_LANDSCAPE

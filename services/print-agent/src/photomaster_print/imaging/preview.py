@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import math
+from dataclasses import replace
 
 from PIL import Image, ImageOps
 
@@ -13,6 +14,7 @@ from ..images import ImageStore
 from ..models import (
     CropRect,
     FitMode,
+    OrientationMode,
     PageMargins,
     PreviewResult,
     PrintPhoto,
@@ -197,6 +199,105 @@ def calculate_n_up_layout(
     }
 
 
+def resolve_sheet_settings(
+    settings: PrintSettings,
+    sheet: SheetLayout,
+    photo_count: int,
+) -> tuple[PrintSettings, dict]:
+    photo_width_mm, photo_height_mm = get_photo_size(sheet.photo_size_id)
+    orientation = (
+        OrientationMode(settings.orientation_mode).value
+        if settings.orientation_mode is not None
+        else ("landscape" if settings.width_mm > settings.height_mm else "portrait")
+    )
+    layout = calculate_n_up_layout(
+        paper_width_mm=settings.width_mm,
+        paper_height_mm=settings.height_mm,
+        paper_size_id=settings.paper_size_id,
+        photo_width_mm=photo_width_mm,
+        photo_height_mm=photo_height_mm,
+        photo_count=photo_count,
+        photos_per_sheet=sheet.photos_per_page,
+        orientation=orientation,
+        margins=settings.margins,
+    )
+    return (
+        replace(
+            settings,
+            width_mm=layout["width_mm"],
+            height_mm=layout["height_mm"],
+            orientation_mode=OrientationMode(layout["orientation"]),
+        ),
+        layout,
+    )
+
+
+def resolve_orientation_settings(
+    image_size: tuple[int, int],
+    settings: PrintSettings,
+    crop: CropRect | None = None,
+) -> PrintSettings:
+    try:
+        width_mm = float(settings.width_mm)
+        height_mm = float(settings.height_mm)
+        mode = OrientationMode(settings.orientation_mode) if settings.orientation_mode is not None else None
+        fit_mode = FitMode(settings.fit_mode)
+    except (AttributeError, TypeError, ValueError, OverflowError) as error:
+        raise AgentError("INVALID_PRINT_SETTINGS", "The print page settings are invalid.", 400) from error
+    if (
+        not math.isfinite(width_mm)
+        or not math.isfinite(height_mm)
+        or width_mm <= 0
+        or height_mm <= 0
+        or image_size[0] <= 0
+        or image_size[1] <= 0
+    ):
+        raise AgentError("INVALID_PRINT_SETTINGS", "The print page settings are invalid.", 400)
+
+    if crop is None:
+        source_width, source_height = image_size
+    else:
+        left, top, right, bottom = validate_crop(crop, image_size)
+        source_width, source_height = right - left, bottom - top
+
+    portrait_width, portrait_height = min(width_mm, height_mm), max(width_mm, height_mm)
+    if mode is None:
+        selected = OrientationMode.LANDSCAPE if width_mm > height_mm else OrientationMode.PORTRAIT
+    elif mode is not OrientationMode.AUTO:
+        selected = mode
+    elif fit_mode is FitMode.STRETCH:
+        selected = OrientationMode.PORTRAIT
+    else:
+        margins = settings.margins
+        validate_page_margins(margins, portrait_width, portrait_height)
+        validate_page_margins(margins, portrait_height, portrait_width)
+        source_ratio = source_width / source_height
+        portrait_ratio = (
+            (portrait_width - margins.left_mm - margins.right_mm)
+            / (portrait_height - margins.top_mm - margins.bottom_mm)
+        )
+        landscape_ratio = (
+            (portrait_height - margins.left_mm - margins.right_mm)
+            / (portrait_width - margins.top_mm - margins.bottom_mm)
+        )
+
+        def visible_area_ratio(page_ratio: float) -> float:
+            return min(source_ratio / page_ratio, page_ratio / source_ratio)
+
+        selected = (
+            OrientationMode.LANDSCAPE
+            if visible_area_ratio(landscape_ratio) > visible_area_ratio(portrait_ratio)
+            else OrientationMode.PORTRAIT
+        )
+
+    return replace(
+        settings,
+        width_mm=portrait_height if selected is OrientationMode.LANDSCAPE else portrait_width,
+        height_mm=portrait_width if selected is OrientationMode.LANDSCAPE else portrait_height,
+        orientation_mode=selected,
+    )
+
+
 def compose_print_page(
     image: Image.Image,
     settings: PrintSettings,
@@ -204,6 +305,7 @@ def compose_print_page(
     crop: CropRect | None = None,
 ) -> Image.Image:
     oriented = ImageOps.exif_transpose(image)
+    settings = resolve_orientation_settings(oriented.size, settings, crop)
     if crop is not None:
         bounds = validate_crop(crop, oriented.size)
         oriented = oriented.crop(bounds)
@@ -236,6 +338,34 @@ def compose_print_page(
 class PreviewRenderer:
     def __init__(self, image_store: ImageStore) -> None:
         self._image_store = image_store
+
+    def resolve_settings_for_image(
+        self,
+        image_id: str,
+        settings: PrintSettings,
+        crop: CropRect | None = None,
+    ) -> PrintSettings:
+        path = self._image_store.get_local_path(image_id)
+        try:
+            with Image.open(path) as image:
+                oriented = ImageOps.exif_transpose(image)
+                return resolve_orientation_settings(oriented.size, settings, crop)
+        except AgentError:
+            raise
+        except (OSError, ValueError, TypeError) as error:
+            raise AgentError(
+                "INVALID_IMAGE",
+                "The selected image is no longer available for preview.",
+                400,
+            ) from error
+
+    def resolve_settings_for_sheet(
+        self,
+        settings: PrintSettings,
+        sheet: SheetLayout,
+        photo_count: int,
+    ) -> PrintSettings:
+        return resolve_sheet_settings(settings, sheet, photo_count)[0]
 
     def render(
         self,
@@ -275,18 +405,7 @@ class PreviewRenderer:
         dpi = _preview_dpi(settings)
         layout = None
         if sheet is not None:
-            size = get_photo_size(sheet.photo_size_id)
-            layout = calculate_n_up_layout(
-                paper_width_mm=settings.width_mm,
-                paper_height_mm=settings.height_mm,
-                paper_size_id=settings.paper_size_id,
-                photo_width_mm=size[0],
-                photo_height_mm=size[1],
-                photo_count=len(photos),
-                photos_per_sheet=sheet.photos_per_page,
-                orientation="landscape" if settings.width_mm > settings.height_mm else "portrait",
-                margins=settings.margins,
-            )
+            effective_settings, layout = resolve_sheet_settings(settings, sheet, len(photos))
             validate_n_up_render_bounds(layout, dpi)
             dpi = (dpi[0], dpi[1])
         rendered_pages = []
@@ -295,10 +414,15 @@ class PreviewRenderer:
                 photo = photos[0]
                 path = self._image_store.get_local_path(photo.image_id)
                 with Image.open(path) as image:
+                    effective_settings = resolve_orientation_settings(
+                        ImageOps.exif_transpose(image).size,
+                        settings,
+                        photo.crop,
+                    )
                     page = (
-                        compose_print_page(image, settings, dpi)
+                        compose_print_page(image, effective_settings, dpi)
                         if photo.crop is None
-                        else compose_print_page(image, settings, dpi, photo.crop)
+                        else compose_print_page(image, effective_settings, dpi, photo.crop)
                     )
                 page = _apply_borderless_preview_expansion(page, settings, dpi)
                 rendered_pages.append(page)
@@ -313,7 +437,7 @@ class PreviewRenderer:
                     sources.append(source)
                 rendered_pages = [
                     _apply_borderless_preview_expansion(page, settings, dpi)
-                    for page in compose_n_up_pages(sources, settings, dpi, layout, sheet)
+                    for page in compose_n_up_pages(sources, effective_settings, dpi, layout, sheet)
                 ]
         except AgentError:
             raise

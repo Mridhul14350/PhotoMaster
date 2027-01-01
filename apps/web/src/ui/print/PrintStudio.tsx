@@ -32,6 +32,7 @@ import "./print.css";
 
 type ConnectionState = "disconnected" | "connecting" | "connected" | "error";
 type PaperOrientation = "portrait" | "landscape";
+type OrientationMode = "auto" | PaperOrientation;
 const ZERO_MARGINS: PageMargins = { topMm: 0, rightMm: 0, bottomMm: 0, leftMm: 0 };
 type BatchPhoto = {
   id: number;
@@ -99,8 +100,32 @@ const sheetPreviewKey = (
   photos: PrintPhoto[],
   sheet: SheetLayout,
 ) => JSON.stringify({ settings, softProof, photos, sheet });
-const paperOrientation = (settings: PrintSettings): PaperOrientation =>
-  settings.widthMm > settings.heightMm ? "landscape" : "portrait";
+const selectedOrientationMode = (settings: PrintSettings): OrientationMode =>
+  settings.orientationMode ?? (settings.widthMm > settings.heightMm ? "landscape" : "portrait");
+const paperOrientation = (
+  settings: PrintSettings,
+  image: ImageMetadata | null,
+  crop: CropRect | null,
+): PaperOrientation => {
+  const mode = selectedOrientationMode(settings);
+  if (mode !== "auto") return mode;
+  if (!image) return settings.widthMm > settings.heightMm ? "landscape" : "portrait";
+  const sourceWidth = crop?.width ?? image.widthPx;
+  const sourceHeight = crop?.height ?? image.heightPx;
+  const width = Math.min(settings.widthMm, settings.heightMm);
+  const height = Math.max(settings.widthMm, settings.heightMm);
+  const margins = settings.margins ?? ZERO_MARGINS;
+  const sourceRatio = sourceWidth / sourceHeight;
+  const portraitRatio =
+    (width - margins.leftMm - margins.rightMm) /
+    (height - margins.topMm - margins.bottomMm);
+  const landscapeRatio =
+    (height - margins.leftMm - margins.rightMm) /
+    (width - margins.topMm - margins.bottomMm);
+  const score = (pageRatio: number) =>
+    Math.min(sourceRatio / pageRatio, pageRatio / sourceRatio);
+  return score(landscapeRatio) > score(portraitRatio) ? "landscape" : "portrait";
+};
 
 function messageOf(error: unknown): string {
   if (error instanceof PrintApiError) return error.message;
@@ -690,14 +715,19 @@ export function PrintStudio() {
     });
   };
 
-  const updateOrientation = (orientation: PaperOrientation) => {
+  const updateOrientation = (orientation: OrientationMode) => {
     setSettings((current) => {
-      if (!current || current.widthMm === current.heightMm) return current;
-      if (paperOrientation(current) === orientation) return current;
+      if (!current) return current;
+      if (orientation === "auto") {
+        return { ...current, orientationMode: "auto" };
+      }
+      const shortSide = Math.min(current.widthMm, current.heightMm);
+      const longSide = Math.max(current.widthMm, current.heightMm);
       return {
         ...current,
-        widthMm: current.heightMm,
-        heightMm: current.widthMm,
+        widthMm: orientation === "landscape" ? longSide : shortSide,
+        heightMm: orientation === "landscape" ? shortSide : longSide,
+        orientationMode: orientation,
       };
     });
   };
@@ -1280,7 +1310,13 @@ export function PrintStudio() {
             style={{
               aspectRatio: preview?.layout
                 ? `${preview.layout.widthMm} / ${preview.layout.heightMm}`
-                : settings ? `${settings.widthMm} / ${settings.heightMm}` : "4 / 6",
+                : settings
+                  ? (
+                    paperOrientation(settings, activePhoto?.image ?? null, activeCrop) === "landscape"
+                      ? `${Math.max(settings.widthMm, settings.heightMm)} / ${Math.min(settings.widthMm, settings.heightMm)}`
+                      : `${Math.min(settings.widthMm, settings.heightMm)} / ${Math.max(settings.widthMm, settings.heightMm)}`
+                  )
+                  : "4 / 6",
             }}
           >
               {preview?.previewDataUrl && image ? (
@@ -1448,15 +1484,20 @@ export function PrintStudio() {
             <label className="print-field">
               <span>Paper orientation</span>
               <select
-                value={settings ? paperOrientation(settings) : "portrait"}
-                disabled={!settings || settings.widthMm === settings.heightMm}
+                value={settings ? selectedOrientationMode(settings) : "portrait"}
+                disabled={!settings}
                 onChange={(event) => {
-                  if (event.target.value === "portrait" || event.target.value === "landscape") {
+                  if (
+                    event.target.value === "auto" ||
+                    event.target.value === "portrait" ||
+                    event.target.value === "landscape"
+                  ) {
                     updateOrientation(event.target.value);
                   }
                 }}
                 aria-label="Paper orientation"
               >
+                <option value="auto">Auto</option>
                 <option value="portrait">Portrait</option>
                 <option value="landscape">Landscape</option>
               </select>

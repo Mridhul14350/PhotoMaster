@@ -11,6 +11,7 @@ from .errors import AgentError
 from .models import (
     ColorOwner,
     FitMode,
+    OrientationMode,
     PrintJobStatus,
     PrintLogEntry,
     PageMargins,
@@ -101,6 +102,11 @@ class StateStore:
             high_speed=payload.get("highSpeed"),
             color_mode_id=payload.get("colorModeId"),
             margins=margins,
+            orientation_mode=(
+                OrientationMode(payload["orientationMode"])
+                if payload.get("orientationMode") is not None
+                else None
+            ),
         )
 
     def save_settings(self, printer_name: str, settings: PrintSettings) -> None:

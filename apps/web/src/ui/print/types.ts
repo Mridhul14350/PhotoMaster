@@ -40,6 +40,7 @@ export type PrintSettings = {
   highSpeed?: boolean | null;
   colorModeId?: string | null;
   margins?: PageMargins;
+  orientationMode?: "auto" | "portrait" | "landscape" | null;
   profileId: string | null;
   renderingIntent:
     | "perceptual"
