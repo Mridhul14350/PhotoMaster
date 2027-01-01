@@ -19,6 +19,7 @@ from .models import (
     PrintJob,
     PrintJobStatus,
     PrintLogEntry,
+    PageMargins,
     PrintPhoto,
     PrintSettings,
     RenderingIntent,
@@ -104,6 +105,7 @@ class JobService:
                 photo_count=len(selected_photos),
                 photos_per_sheet=sheet.photos_per_page,
                 orientation="landscape" if settings.width_mm > settings.height_mm else "portrait",
+                margins=settings.margins,
             )
             settings = replace(settings, width_mm=layout["width_mm"], height_mm=layout["height_mm"])
             if layout["pages"] > 1 and not callable(getattr(self._adapter, "submit_pages", None)):
@@ -206,6 +208,7 @@ class JobService:
             )
             width = float(settings.width_mm)
             height = float(settings.height_mm)
+            preview.validate_page_margins(settings.margins, width, height)
             FitMode(settings.fit_mode)
             RenderingIntent(settings.rendering_intent)
             valid_dimensions = math.isfinite(width) and math.isfinite(height) and width > 0 and height > 0
@@ -271,6 +274,10 @@ class JobService:
             )
         return paper.label
 
+    def get_hard_margins(self, settings: PrintSettings) -> PageMargins | None:
+        getter = getattr(self._adapter, "get_hard_margins", None)
+        return getter(settings) if callable(getter) else None
+
     def _run_job(
         self,
         job_id: str,
@@ -317,6 +324,7 @@ class JobService:
                             photo_count=len(photos),
                             photos_per_sheet=sheet.photos_per_page,
                             orientation="landscape" if settings.width_mm > settings.height_mm else "portrait",
+                            margins=settings.margins,
                         )
                         preview.validate_n_up_render_bounds(layout, dpi)
                         sources = []

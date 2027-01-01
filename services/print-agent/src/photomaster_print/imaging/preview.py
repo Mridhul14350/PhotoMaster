@@ -10,7 +10,15 @@ from PIL import Image, ImageOps
 
 from ..errors import AgentError
 from ..images import ImageStore
-from ..models import CropRect, FitMode, PreviewResult, PrintPhoto, PrintSettings, SheetLayout
+from ..models import (
+    CropRect,
+    FitMode,
+    PageMargins,
+    PreviewResult,
+    PrintPhoto,
+    PrintSettings,
+    SheetLayout,
+)
 
 
 _MM_PER_INCH = 25.4
@@ -18,6 +26,43 @@ _PREVIEW_MAX_EDGE = 1600
 _PREVIEW_DPI = 300
 _MAX_LAYOUT_EDGE = 20_000
 _MAX_LAYOUT_PIXELS = 100_000_000
+
+
+def validate_page_margins(
+    margins: PageMargins,
+    width_mm: float,
+    height_mm: float,
+) -> None:
+    if not isinstance(margins, PageMargins):
+        raise AgentError("INVALID_PRINT_SETTINGS", "The print margins are invalid.", 400)
+    values = (margins.top_mm, margins.right_mm, margins.bottom_mm, margins.left_mm)
+    try:
+        valid_values = all(
+            not isinstance(value, bool)
+            and isinstance(value, (int, float))
+            and math.isfinite(value)
+            and value >= 0
+            for value in values
+        )
+        valid_page = (
+            not isinstance(width_mm, bool)
+            and not isinstance(height_mm, bool)
+            and isinstance(width_mm, (int, float))
+            and isinstance(height_mm, (int, float))
+            and math.isfinite(width_mm)
+            and math.isfinite(height_mm)
+            and width_mm > 0
+            and height_mm > 0
+        )
+    except (TypeError, ValueError, OverflowError):
+        valid_values = valid_page = False
+    if (
+        not valid_values
+        or not valid_page
+        or float(margins.left_mm) + float(margins.right_mm) >= float(width_mm)
+        or float(margins.top_mm) + float(margins.bottom_mm) >= float(height_mm)
+    ):
+        raise AgentError("INVALID_PRINT_SETTINGS", "The print margins are invalid.", 400)
 
 
 def calculate_n_up_layout(
@@ -31,6 +76,7 @@ def calculate_n_up_layout(
     photos_per_sheet: int | None = None,
     orientation: str = "auto",
     fill: str = "centred",
+    margins: PageMargins | None = None,
 ) -> dict:
     values = (paper_width_mm, paper_height_mm, photo_width_mm, photo_height_mm)
     try:
@@ -49,6 +95,8 @@ def calculate_n_up_layout(
         raise AgentError("INVALID_SHEET_LAYOUT", "The sheet photo count is invalid.", 400)
     if orientation not in ("auto", "portrait", "landscape") or fill not in ("centred", "corner"):
         raise AgentError("INVALID_SHEET_LAYOUT", "The sheet layout options are invalid.", 400)
+    page_margins = margins if margins is not None else PageMargins()
+    validate_page_margins(page_margins, float(paper_width_mm), float(paper_height_mm))
 
     style = {
         "4x6": "edge-to-edge",
@@ -80,8 +128,12 @@ def calculate_n_up_layout(
         width, height = float(paper_width_mm), float(paper_height_mm)
         if (width > height) != (selected_orientation == "landscape"):
             width, height = height, width
-        available_width = width - 2 * margin_mm
-        available_height = height - 2 * margin_mm
+        left_mm = margin_mm + page_margins.left_mm
+        right_mm = margin_mm + page_margins.right_mm
+        top_mm = margin_mm + page_margins.top_mm
+        bottom_mm = margin_mm + page_margins.bottom_mm
+        available_width = width - left_mm - right_mm
+        available_height = height - top_mm - bottom_mm
         columns = max(0, math.floor((available_width + gap_mm) / (photo_width_mm + gap_mm)))
         rows = max(0, math.floor((available_height + gap_mm) / (photo_height_mm + gap_mm)))
         capacity = columns * rows
@@ -108,8 +160,8 @@ def calculate_n_up_layout(
         page_rows = math.ceil(page_count / page_columns)
         grid_width = page_columns * photo_width_mm + max(0, page_columns - 1) * gap_mm
         grid_height = page_rows * photo_height_mm + max(0, page_rows - 1) * gap_mm
-        origin_x = margin_mm + (available_width - grid_width) / 2 if fill == "centred" else margin_mm
-        origin_y = margin_mm + (available_height - grid_height) / 2 if fill == "centred" else margin_mm
+        origin_x = left_mm + (available_width - grid_width) / 2 if fill == "centred" else left_mm
+        origin_y = top_mm + (available_height - grid_height) / 2 if fill == "centred" else top_mm
         row, column = divmod(position, page_columns)
         placements.append({
             "index": index,
@@ -126,6 +178,12 @@ def calculate_n_up_layout(
         "style": style,
         "fill": fill,
         "margin_mm": margin_mm,
+        "user_margins_mm": {
+            "top_mm": page_margins.top_mm,
+            "right_mm": page_margins.right_mm,
+            "bottom_mm": page_margins.bottom_mm,
+            "left_mm": page_margins.left_mm,
+        },
         "gap_mm": gap_mm,
         "capacity": capacity,
         "photos_per_sheet": per_sheet,
@@ -145,12 +203,11 @@ def compose_print_page(
     dpi: tuple[int, int],
     crop: CropRect | None = None,
 ) -> Image.Image:
-    _page_layout(image.size, settings, dpi)
     oriented = ImageOps.exif_transpose(image)
     if crop is not None:
         bounds = validate_crop(crop, oriented.size)
         oriented = oriented.crop(bounds)
-    page_width, page_height, target_width, target_height, ppi = _page_layout(
+    page_width, page_height, target_width, target_height, offset_x, offset_y, ppi = _page_layout(
         oriented.size,
         settings,
         dpi,
@@ -159,9 +216,9 @@ def compose_print_page(
     rgb = _to_rgb(oriented)
 
     if mode is FitMode.FILL:
-        page = ImageOps.fit(
+        resized = ImageOps.fit(
             rgb,
-            (page_width, page_height),
+            (target_width, target_height),
             method=Image.Resampling.LANCZOS,
             centering=(0.5, 0.5),
         )
@@ -170,11 +227,8 @@ def compose_print_page(
             (target_width, target_height),
             resample=Image.Resampling.LANCZOS,
         )
-        page = Image.new("RGB", (page_width, page_height), "white")
-        page.paste(
-            resized,
-            ((page_width - target_width) // 2, (page_height - target_height) // 2),
-        )
+    page = Image.new("RGB", (page_width, page_height), "white")
+    page.paste(resized, (offset_x, offset_y))
     page.info["ppi"] = ppi
     return page
 
@@ -189,11 +243,13 @@ class PreviewRenderer:
         settings: PrintSettings,
         soft_proof: bool,
         crop: CropRect | None = None,
+        hard_margins_mm: PageMargins | None = None,
     ) -> PreviewResult:
         return self._render_photos(
             [PrintPhoto(image_id, crop)],
             settings,
             soft_proof,
+            hard_margins_mm=hard_margins_mm,
         )
 
     def render_sheet(
@@ -202,10 +258,11 @@ class PreviewRenderer:
         settings: PrintSettings,
         soft_proof: bool,
         layout: SheetLayout,
+        hard_margins_mm: PageMargins | None = None,
     ) -> PreviewResult:
         if not photos:
             raise AgentError("INVALID_SHEET_LAYOUT", "Select at least one photo for the sheet.", 400)
-        return self._render_photos(photos, settings, soft_proof, layout)
+        return self._render_photos(photos, settings, soft_proof, layout, hard_margins_mm)
 
     def _render_photos(
         self,
@@ -213,6 +270,7 @@ class PreviewRenderer:
         settings: PrintSettings,
         soft_proof: bool,
         sheet: SheetLayout | None = None,
+        hard_margins_mm: PageMargins | None = None,
     ) -> PreviewResult:
         dpi = _preview_dpi(settings)
         layout = None
@@ -227,6 +285,7 @@ class PreviewRenderer:
                 photo_count=len(photos),
                 photos_per_sheet=sheet.photos_per_page,
                 orientation="landscape" if settings.width_mm > settings.height_mm else "portrait",
+                margins=settings.margins,
             )
             validate_n_up_render_bounds(layout, dpi)
             dpi = (dpi[0], dpi[1])
@@ -301,6 +360,26 @@ class PreviewRenderer:
                 f"Borderless preview simulates {settings.borderless_expansion_mm:g} mm "
                 "of image overrun at each paper edge; edge content is cropped at the paper boundary."
             )
+        if hard_margins_mm is None:
+            warnings.append("Printer hard margins are unknown; content near the paper edge may be clipped.")
+        elif any(
+            selected < required
+            for selected, required in zip(
+                (
+                    settings.margins.top_mm,
+                    settings.margins.right_mm,
+                    settings.margins.bottom_mm,
+                    settings.margins.left_mm,
+                ),
+                (
+                    hard_margins_mm.top_mm,
+                    hard_margins_mm.right_mm,
+                    hard_margins_mm.bottom_mm,
+                    hard_margins_mm.left_mm,
+                ),
+            )
+        ):
+            warnings.append("Selected margins are smaller than the printer hard margins; edge content may be clipped.")
         return PreviewResult(
             preview_data_url=page_data_urls[0],
             ppi=ppi,
@@ -310,6 +389,7 @@ class PreviewRenderer:
             soft_proof_applied=False,
             preview_pages=page_data_urls,
             layout=_public_layout(layout) if layout is not None else None,
+            hard_margins_mm=hard_margins_mm,
         )
 
 
@@ -527,7 +607,7 @@ def _page_layout(
     image_size: tuple[int, int],
     settings: PrintSettings,
     dpi: tuple[int, int],
-) -> tuple[int, int, int, int, float]:
+) -> tuple[int, int, int, int, int, int, float]:
     try:
         paper_width_mm = float(settings.width_mm)
         paper_height_mm = float(settings.height_mm)
@@ -567,6 +647,16 @@ def _page_layout(
         )
     page_width = max(1, round(page_width_px))
     page_height = max(1, round(page_height_px))
+    margins = settings.margins
+    validate_page_margins(margins, paper_width_mm, paper_height_mm)
+    left_px = round(margins.left_mm / _MM_PER_INCH * dpi_x)
+    right_px = round(margins.right_mm / _MM_PER_INCH * dpi_x)
+    top_px = round(margins.top_mm / _MM_PER_INCH * dpi_y)
+    bottom_px = round(margins.bottom_mm / _MM_PER_INCH * dpi_y)
+    content_width = page_width - left_px - right_px
+    content_height = page_height - top_px - bottom_px
+    if content_width <= 0 or content_height <= 0:
+        raise AgentError("INVALID_PRINT_SETTINGS", "The print margins leave no printable area.", 400)
     if (
         max(page_width, page_height) > _MAX_LAYOUT_EDGE
         or page_width * page_height > _MAX_LAYOUT_PIXELS
@@ -576,22 +666,26 @@ def _page_layout(
             "The selected paper layout exceeds the supported render size.",
             413,
         )
-    width_ppi = image_size[0] / paper_width_in
-    height_ppi = image_size[1] / paper_height_in
+    width_ppi = image_size[0] / ((paper_width_mm - margins.left_mm - margins.right_mm) / _MM_PER_INCH)
+    height_ppi = image_size[1] / ((paper_height_mm - margins.top_mm - margins.bottom_mm) / _MM_PER_INCH)
     if not math.isfinite(width_ppi) or not math.isfinite(height_ppi):
         raise AgentError("INVALID_PRINT_SETTINGS", "The print page settings are invalid.", 400)
 
     if fit_mode is FitMode.FIT:
         ppi = max(width_ppi, height_ppi)
-        target_width = max(1, min(page_width, round(image_size[0] / ppi * dpi_x)))
-        target_height = max(1, min(page_height, round(image_size[1] / ppi * dpi_y)))
+        target_width = max(1, min(content_width, round(image_size[0] / ppi * dpi_x)))
+        target_height = max(1, min(content_height, round(image_size[1] / ppi * dpi_y)))
+        offset_x = left_px + (content_width - target_width) // 2
+        offset_y = top_px + (content_height - target_height) // 2
     elif fit_mode is FitMode.FILL:
         ppi = min(width_ppi, height_ppi)
-        target_width, target_height = page_width, page_height
+        target_width, target_height = content_width, content_height
+        offset_x, offset_y = left_px, top_px
     else:
         ppi = min(width_ppi, height_ppi)
-        target_width, target_height = page_width, page_height
-    return page_width, page_height, target_width, target_height, ppi
+        target_width, target_height = content_width, content_height
+        offset_x, offset_y = left_px, top_px
+    return page_width, page_height, target_width, target_height, offset_x, offset_y, ppi
 
 
 def _preview_dpi(settings: PrintSettings) -> tuple[int, int]:
@@ -640,6 +734,12 @@ def _public_layout(layout: dict) -> dict:
         "heightMm": layout["height_mm"],
         "marginMm": layout["margin_mm"],
         "gapMm": layout["gap_mm"],
+        "userMarginsMm": {
+            "topMm": layout["user_margins_mm"]["top_mm"],
+            "rightMm": layout["user_margins_mm"]["right_mm"],
+            "bottomMm": layout["user_margins_mm"]["bottom_mm"],
+            "leftMm": layout["user_margins_mm"]["left_mm"],
+        },
         "placements": [
             {
                 "index": item["index"],

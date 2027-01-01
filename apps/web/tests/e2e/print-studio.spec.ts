@@ -19,6 +19,7 @@ const SETTINGS = {
   renderingIntent: "perceptual",
   colorOwner: "driver",
   colorModeId: null,
+  margins: { topMm: 0, rightMm: 0, bottomMm: 0, leftMm: 0 },
 } as const;
 
 type FakeOptions = {
@@ -348,7 +349,10 @@ async function fakeLoopback(page: Page, options: FakeOptions = {}) {
           } : {}),
           ppi: 180,
           gamutWarnings: ["Synthetic patterned gamut warning"],
-          warnings: [],
+          warnings: [
+            "Printer hard margins are unknown; content near the paper edge may be clipped.",
+          ],
+          hardMarginsMm: null,
           settingsRevision: JSON.parse(body).settings.fitMode,
         }),
       });
@@ -1051,6 +1055,52 @@ test("print readiness requires a current preview and supported settings", async 
     softProof: false,
     crop: { x: 0, y: 0, width: 1200, height: 1800 },
   });
+});
+
+test("linked margins update the preview and unknown printer hard margins are warned", async ({ page }) => {
+  await fakeLoopback(page);
+  await page.goto("/print-studio/");
+  await connectWithConfiguredAgent(page);
+  await choosePhotos(page, {
+    name: "margin-photo.jpg",
+    mimeType: "image/jpeg",
+    buffer: Buffer.from("synthetic image bytes"),
+  });
+  await expect(page.locator(".print-batch-status")).toHaveText(["ready"]);
+  await expect(page.getByLabel("Printer hard margins")).toHaveText("Printer hard margins are unknown.");
+  await expect(page.getByText(
+    "Printer hard margins are unknown; content near the paper edge may be clipped.",
+  )).toBeVisible();
+
+  const linkedPreview = page.waitForRequest((request) =>
+    new URL(request.url()).pathname.endsWith("/preview") &&
+    JSON.parse(request.postData() ?? "{}").settings.margins?.topMm === 4
+  );
+  await page.getByLabel("Top margin (mm)").fill("4");
+  await linkedPreview;
+  await expect(page.getByLabel("Right margin (mm)")).toHaveValue("4");
+  await expect(page.getByLabel("Bottom margin (mm)")).toHaveValue("4");
+  await expect(page.getByLabel("Left margin (mm)")).toHaveValue("4");
+
+  await page.getByLabel("Link all margins").uncheck();
+  const independentPreview = page.waitForRequest((request) => {
+    if (!new URL(request.url()).pathname.endsWith("/preview")) return false;
+    const margins = JSON.parse(request.postData() ?? "{}").settings.margins;
+    return margins?.rightMm === 7 && margins?.topMm === 4;
+  });
+  await page.getByLabel("Right margin (mm)").fill("7");
+  await independentPreview;
+  await expect(page.getByLabel("Top margin (mm)")).toHaveValue("4");
+  await expect(page.getByLabel("Right margin (mm)")).toHaveValue("7");
+
+  const relinkedPreview = page.waitForRequest((request) => {
+    if (!new URL(request.url()).pathname.endsWith("/preview")) return false;
+    const margins = JSON.parse(request.postData() ?? "{}").settings.margins;
+    return margins?.topMm === 4 && margins?.rightMm === 4;
+  });
+  await page.getByLabel("Link all margins").check();
+  await relinkedPreview;
+  await expect(page.getByLabel("Right margin (mm)")).toHaveValue("4");
 });
 
 test("a failed preview after selecting another photo cannot reuse the previous preview", async ({ page }) => {

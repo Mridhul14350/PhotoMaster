@@ -26,11 +26,13 @@ import type {
   PrinterCapabilities,
   PrinterSummary,
   Profile,
+  PageMargins,
 } from "./types.js";
 import "./print.css";
 
 type ConnectionState = "disconnected" | "connecting" | "connected" | "error";
 type PaperOrientation = "portrait" | "landscape";
+const ZERO_MARGINS: PageMargins = { topMm: 0, rightMm: 0, bottomMm: 0, leftMm: 0 };
 type BatchPhoto = {
   id: number;
   file: File;
@@ -143,6 +145,7 @@ export function PrintStudio() {
   const [presets, setPresets] = useState<PrintPreset[]>([]);
   const [recentJobs, setRecentJobs] = useState<PrintLogEntry[]>([]);
   const [settings, setSettings] = useState<PrintSettings | null>(null);
+  const [marginsLinked, setMarginsLinked] = useState(true);
   const [image, setImage] = useState<ImageMetadata | null>(null);
   const [preview, setPreview] = useState<PreviewResult | null>(null);
   const [previewSettingsKey, setPreviewSettingsKey] = useState("");
@@ -338,6 +341,16 @@ export function PrintStudio() {
       ++capabilityAttemptId.current;
     };
   }, [connectWithConnection]);
+
+  useEffect(() => {
+    const margins = settings?.margins;
+    setMarginsLinked(
+      !margins ||
+      margins.topMm === margins.rightMm &&
+      margins.topMm === margins.bottomMm &&
+      margins.topMm === margins.leftMm,
+    );
+  }, [settings?.margins]);
 
   useEffect(() => {
     if (!api || !image || !settings) return;
@@ -686,6 +699,25 @@ export function PrintStudio() {
         widthMm: current.heightMm,
         heightMm: current.widthMm,
       };
+    });
+  };
+
+  const updateMargin = (side: keyof PageMargins, value: number) => {
+    if (!settings) return;
+    const current = settings.margins ?? ZERO_MARGINS;
+    updateSettings({
+      margins: marginsLinked
+        ? { topMm: value, rightMm: value, bottomMm: value, leftMm: value }
+        : { ...current, [side]: value },
+    });
+  };
+
+  const linkPageMargins = (linked: boolean) => {
+    setMarginsLinked(linked);
+    if (!linked || !settings) return;
+    const topMm = settings.margins?.topMm ?? 0;
+    updateSettings({
+      margins: { topMm, rightMm: topMm, bottomMm: topMm, leftMm: topMm },
     });
   };
 
@@ -1314,6 +1346,13 @@ export function PrintStudio() {
               {preview.gamutWarnings.map((warning) => <li key={warning}>{warning}</li>)}
             </ul>
           ) : null}
+          {preview && (
+            <p className="print-muted-copy" role="status" aria-label="Printer hard margins">
+              {preview.hardMarginsMm
+                ? `Printer hard margins: top ${preview.hardMarginsMm.topMm.toFixed(1)} mm, right ${preview.hardMarginsMm.rightMm.toFixed(1)} mm, bottom ${preview.hardMarginsMm.bottomMm.toFixed(1)} mm, left ${preview.hardMarginsMm.leftMm.toFixed(1)} mm.`
+                : "Printer hard margins are unknown."}
+            </p>
+          )}
           {outputMode === "n-up" && preview?.layout && (
             <p className="print-muted-copy" role="status">
               {preview.layout.orientation} · {preview.layout.photosPerPage} per page ·
@@ -1458,6 +1497,44 @@ export function PrintStudio() {
                 <option value="stretch">Stretch</option>
               </select>
             </label>
+
+            <fieldset className="print-margin-fields">
+              <legend>Margins (mm)</legend>
+              <label className="print-check-control">
+                <input
+                  type="checkbox"
+                  checked={marginsLinked}
+                  onChange={(event) => linkPageMargins(event.target.checked)}
+                  aria-label="Link all margins"
+                />
+                Link all margins
+              </label>
+              <div className="print-field-pair">
+                {([
+                  ["topMm", "Top margin (mm)"],
+                  ["rightMm", "Right margin (mm)"],
+                  ["bottomMm", "Bottom margin (mm)"],
+                  ["leftMm", "Left margin (mm)"],
+                ] as const).map(([side, label]) => (
+                  <label className="print-field" key={side}>
+                    <span>{label}</span>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.1"
+                      value={settings?.margins?.[side] ?? 0}
+                      onChange={(event) => updateMargin(side, Number(event.target.value))}
+                      aria-label={label}
+                    />
+                  </label>
+                ))}
+              </div>
+              {outputMode === "n-up" && (
+                <p className="print-muted-copy">
+                  Margins are added outside the sheet layout&apos;s existing spacing.
+                </p>
+              )}
+            </fieldset>
 
             <div className="print-field-pair">
               <label className="print-field">
@@ -1656,7 +1733,17 @@ export function PrintStudio() {
             </p>
           )}
           {preview?.warnings.map((warning) => (
-            <p className="print-muted-copy" key={warning}>{warning}</p>
+            <p
+              className={
+                warning.startsWith("Printer hard margins are unknown") ||
+                warning.startsWith("Selected margins are smaller")
+                  ? "print-warning"
+                  : "print-muted-copy"
+              }
+              key={warning}
+            >
+              {warning}
+            </p>
           ))}
           <button
             type="button"

@@ -13,6 +13,7 @@ from .models import (
     FitMode,
     PrintJobStatus,
     PrintLogEntry,
+    PageMargins,
     PrintSettings,
     RenderingIntent,
 )
@@ -69,6 +70,20 @@ class StateStore:
             return None
 
         payload = json.loads(row[0])
+        margin_payload = payload.get("margins")
+        if "margins" not in payload:
+            margins = PageMargins()
+        elif isinstance(margin_payload, dict) and set(margin_payload) == {
+            "topMm", "rightMm", "bottomMm", "leftMm"
+        }:
+            margins = PageMargins(
+                top_mm=margin_payload["topMm"],
+                right_mm=margin_payload["rightMm"],
+                bottom_mm=margin_payload["bottomMm"],
+                left_mm=margin_payload["leftMm"],
+            )
+        else:
+            raise AgentError("INVALID_PRINT_SETTINGS", "The saved print margins are invalid.", 400)
         return PrintSettings(
             printer_name=payload["printerName"],
             paper_size_id=payload["paperSizeId"],
@@ -85,6 +100,7 @@ class StateStore:
             borderless_expansion_mm=payload.get("borderlessExpansionMm"),
             high_speed=payload.get("highSpeed"),
             color_mode_id=payload.get("colorModeId"),
+            margins=margins,
         )
 
     def save_settings(self, printer_name: str, settings: PrintSettings) -> None:

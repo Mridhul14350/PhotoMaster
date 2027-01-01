@@ -19,6 +19,7 @@ from photomaster_print.models import (
     ColorOwner,
     BorderlessExpansionOption,
     FitMode,
+    PageMargins,
     PaperSizeOption,
     PrintJobStatus,
     PrintOption,
@@ -115,7 +116,16 @@ class FakeGdiContext:
         self.calls.append(("delete_dc",))
 
     def GetDeviceCaps(self, capability):
-        return {10: 300, 11: 600, 12: 11, 13: 17}[capability]
+        return {
+            10: 300,
+            11: 600,
+            12: 11,
+            13: 17,
+            14: 1000,
+            15: 2000,
+            16: 1022,
+            17: 2034,
+        }[capability]
 
     def GetHandleOutput(self):
         return 17
@@ -196,6 +206,10 @@ def _gdi_adapter():
         DM_MEDIATYPE=4,
         DM_PRINTQUALITY=8,
         DM_YRESOLUTION=16,
+        HORZRES=14,
+        VERTRES=15,
+        PHYSICALWIDTH=16,
+        PHYSICALHEIGHT=17,
     )
     imagewin = FakeImageWin()
     adapter = GDIPrintAdapter(printer, ui, gui, con, imagewin)
@@ -499,6 +513,22 @@ class GdiComposerIntegrationTests(unittest.TestCase):
 
 
 class GDIPrintAdapterTests(unittest.TestCase):
+    def test_reports_driver_hard_margins_in_millimetres(self):
+        adapter, _, ui, _, _, _ = _gdi_adapter()
+
+        margins = adapter.get_hard_margins(GDI_SETTINGS)
+
+        self.assertEqual(
+            margins,
+            PageMargins(
+                top_mm=17 / 600 * 25.4,
+                right_mm=11 / 300 * 25.4,
+                bottom_mm=17 / 600 * 25.4,
+                left_mm=11 / 300 * 25.4,
+            ),
+        )
+        self.assertIn(("delete_dc",), ui.context.calls)
+
     def test_reports_cancellation_unavailable_when_gdi_abort_callback_is_missing(self):
         printer = FakeWin32Print()
         printer.SetAbortProc = None

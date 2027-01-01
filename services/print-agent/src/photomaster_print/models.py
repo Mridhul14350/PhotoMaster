@@ -90,6 +90,14 @@ class SheetLayout(JsonModel):
     photos_per_page: int | None = None
 
 
+@dataclass(frozen=True)
+class PageMargins(JsonModel):
+    top_mm: float = 0.0
+    right_mm: float = 0.0
+    bottom_mm: float = 0.0
+    left_mm: float = 0.0
+
+
 @dataclass
 class PrintOption(JsonModel):
     id: str
@@ -120,6 +128,7 @@ class PrintSettings(JsonModel):
     borderless_expansion_mm: float | None = None
     high_speed: bool | None = None
     color_mode_id: str | None = None
+    margins: PageMargins = field(default_factory=PageMargins)
 
     def to_dict(self) -> dict[str, Any]:
         result = super().to_dict()
@@ -218,6 +227,7 @@ class PreviewResult(JsonModel):
     soft_proof_applied: bool
     preview_pages: list[str] = field(default_factory=list)
     layout: dict[str, Any] | None = None
+    hard_margins_mm: PageMargins | None = None
 
     def to_dict(self) -> dict[str, Any]:
         result = super().to_dict()

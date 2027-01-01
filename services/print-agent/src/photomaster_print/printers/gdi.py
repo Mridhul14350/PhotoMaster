@@ -10,7 +10,7 @@ from typing import Protocol
 from PIL import Image
 
 from ..errors import AgentError
-from ..models import PrintSettings
+from ..models import PageMargins, PrintSettings
 from .windows import (
     _apply_print_ticket_color_mode,
     _apply_print_ticket_expansion,
@@ -119,6 +119,42 @@ class GDIPrintAdapter:
         with self._lock:
             self._dc = dc
         return dpi
+
+    def get_hard_margins(self, settings: PrintSettings) -> PageMargins | None:
+        dc = None
+        try:
+            devmode = self._configured_devmode(settings)
+            handle = self._win32gui.CreateDC("WINSPOOL", settings.printer_name, None, devmode)
+            dc = self._win32ui.CreateDCFromHandle(handle)
+            caps = self._win32con
+            dpi_x = int(dc.GetDeviceCaps(caps.LOGPIXELSX))
+            dpi_y = int(dc.GetDeviceCaps(caps.LOGPIXELSY))
+            offset_x = int(dc.GetDeviceCaps(caps.PHYSICALOFFSETX))
+            offset_y = int(dc.GetDeviceCaps(caps.PHYSICALOFFSETY))
+            printable_width = int(dc.GetDeviceCaps(caps.HORZRES))
+            printable_height = int(dc.GetDeviceCaps(caps.VERTRES))
+            physical_width = int(dc.GetDeviceCaps(caps.PHYSICALWIDTH))
+            physical_height = int(dc.GetDeviceCaps(caps.PHYSICALHEIGHT))
+            margins_px = (
+                offset_y,
+                physical_width - offset_x - printable_width,
+                physical_height - offset_y - printable_height,
+                offset_x,
+            )
+            if min(dpi_x, dpi_y, physical_width, physical_height) <= 0 or min(margins_px) < 0:
+                return None
+            return PageMargins(
+                top_mm=margins_px[0] * 25.4 / dpi_y,
+                right_mm=margins_px[1] * 25.4 / dpi_x,
+                bottom_mm=margins_px[2] * 25.4 / dpi_y,
+                left_mm=margins_px[3] * 25.4 / dpi_x,
+            )
+        except Exception:
+            # Hard-margin measurement is optional; the preview reports when it is unavailable.
+            return None
+        finally:
+            if dc is not None:
+                dc.DeleteDC()
 
     def submit(
         self,

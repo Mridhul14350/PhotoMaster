@@ -51,6 +51,12 @@ class ModelContractTests(unittest.TestCase):
                 "profileId": None,
                 "renderingIntent": "relative_colorimetric",
                 "colorOwner": "driver",
+                "margins": {
+                    "topMm": 0.0,
+                    "rightMm": 0.0,
+                    "bottomMm": 0.0,
+                    "leftMm": 0.0,
+                },
             },
         )
 
@@ -115,6 +121,7 @@ class ModelContractTests(unittest.TestCase):
                     "warnings": ["warning"],
                     "settingsRevision": "rev-1",
                     "softProofApplied": False,
+                    "hardMarginsMm": None,
                 },
             ),
             (

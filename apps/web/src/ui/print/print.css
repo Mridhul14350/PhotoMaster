@@ -242,6 +242,21 @@
   gap: 12px;
 }
 
+.print-margin-fields {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  margin: 0;
+  padding: 11px;
+  border: 1px solid var(--line);
+}
+
+.print-margin-fields legend {
+  padding: 0 5px;
+  font-size: 12px;
+  font-weight: 700;
+}
+
 .print-muted-copy {
   color: var(--muted);
   font-size: 13px;

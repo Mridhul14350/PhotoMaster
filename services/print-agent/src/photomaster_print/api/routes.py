@@ -16,6 +16,7 @@ from ..models import (
     ColorOwner,
     CropRect,
     FitMode,
+    PageMargins,
     PrintSettings,
     PrintPhoto,
     SheetLayout,
@@ -25,6 +26,7 @@ from ..printers.base import (
     color_mode_selection_supported,
     high_speed_selection_supported,
 )
+from ..imaging.preview import validate_page_margins
 
 
 def _error(code: str, message: str, status: int) -> JSONResponse:
@@ -69,7 +71,8 @@ def _parse_settings(value: Any) -> PrintSettings:
     expansion_fields = {"borderlessExpansionId", "borderlessExpansionMm"}
     high_speed_fields = {"highSpeed"}
     color_mode_fields = {"colorModeId"}
-    optional = expansion_fields | high_speed_fields | color_mode_fields
+    margin_fields = {"margins"}
+    optional = expansion_fields | high_speed_fields | color_mode_fields | margin_fields
     if not required.issubset(payload) or set(payload) - required - optional:
         raise AgentError("INVALID_PRINT_SETTINGS", message, 400)
 
@@ -124,6 +127,29 @@ def _parse_settings(value: Any) -> PrintSettings:
         color_owner = ColorOwner(payload["colorOwner"])
     except (TypeError, ValueError):
         raise AgentError("INVALID_PRINT_SETTINGS", message, 400) from None
+    margin_payload = payload.get("margins")
+    if "margins" not in payload:
+        margins = PageMargins()
+    else:
+        if (
+            not isinstance(margin_payload, dict)
+            or set(margin_payload) != {"topMm", "rightMm", "bottomMm", "leftMm"}
+            or any(
+                isinstance(value, bool) or not isinstance(value, (int, float))
+                for value in margin_payload.values()
+            )
+        ):
+            raise AgentError("INVALID_PRINT_SETTINGS", message, 400)
+        margins = PageMargins(
+            top_mm=float(margin_payload["topMm"]),
+            right_mm=float(margin_payload["rightMm"]),
+            bottom_mm=float(margin_payload["bottomMm"]),
+            left_mm=float(margin_payload["leftMm"]),
+        )
+        try:
+            validate_page_margins(margins, float(width), float(height))
+        except AgentError as error:
+            raise AgentError("INVALID_PRINT_SETTINGS", message, 400) from error
     return PrintSettings(
         payload["printerName"],
         payload["paperSizeId"],
@@ -140,7 +166,18 @@ def _parse_settings(value: Any) -> PrintSettings:
         float(expansion_mm) if expansion_mm is not None else None,
         high_speed,
         color_mode_id,
+        margins,
     )
+
+
+async def _get_hard_margins(
+    application: AgentApplication,
+    settings: PrintSettings,
+) -> PageMargins | None:
+    getter = getattr(application.jobs, "get_hard_margins", None)
+    if not callable(getter):
+        return None
+    return await run_in_threadpool(getter, settings)
 
 
 def _parse_crop(value: Any) -> CropRect | None:
@@ -297,12 +334,14 @@ def create_router(application: AgentApplication) -> APIRouter:
             settings = _parse_settings(payload["settings"])
             sheet = _parse_sheet(payload["sheet"])
             await _validate_preview_settings(application, settings)
+            hard_margins = await _get_hard_margins(application, settings)
             result = await run_in_threadpool(
                 application.previews.render_sheet,
                 photos,
                 settings,
                 payload["softProof"],
                 sheet,
+                **({"hard_margins_mm": hard_margins} if hard_margins is not None else {}),
             )
             return result.to_dict()
         if (
@@ -313,11 +352,13 @@ def create_router(application: AgentApplication) -> APIRouter:
         settings = _parse_settings(payload["settings"])
         crop = _parse_crop(payload.get("crop"))
         await _validate_preview_settings(application, settings)
+        hard_margins = await _get_hard_margins(application, settings)
         preview_arguments = (image_id, settings, payload["softProof"])
         result = await run_in_threadpool(
             application.previews.render,
             *preview_arguments,
             *(() if crop is None else (crop,)),
+            **({"hard_margins_mm": hard_margins} if hard_margins is not None else {}),
         )
         return result.to_dict()
 

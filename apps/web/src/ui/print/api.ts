@@ -106,6 +106,13 @@ function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every(isString);
 }
 
+function isPageMargins(value: unknown): boolean {
+  return isRecord(value) &&
+    ["topMm", "rightMm", "bottomMm", "leftMm"].every((side) =>
+      isFiniteNumber(value[side]) && value[side] >= 0
+    );
+}
+
 function isSheetPreviewLayout(value: unknown): boolean {
   return value === null || value === undefined || (
     isRecord(value) &&
@@ -120,6 +127,7 @@ function isSheetPreviewLayout(value: unknown): boolean {
     isFiniteNumber(value.heightMm) &&
     isFiniteNumber(value.marginMm) &&
     isFiniteNumber(value.gapMm) &&
+    (value.userMarginsMm === undefined || isPageMargins(value.userMarginsMm)) &&
     Array.isArray(value.placements) &&
     value.placements.every((item) =>
       isRecord(item) &&
@@ -175,7 +183,8 @@ function isPrintSettings(value: unknown): value is PrintSettings {
       value.colorModeId === undefined ||
       value.colorModeId === null ||
       (isString(value.colorModeId) && value.colorModeId.length > 0)
-    );
+    ) &&
+    (value.margins === undefined || isPageMargins(value.margins));
 }
 
 function isColorModeCapability(value: unknown): value is ColorModeCapability {
@@ -199,6 +208,11 @@ function isPreviewResult(value: unknown): value is PreviewResult {
     isStringArray(value.gamutWarnings) &&
     isStringArray(value.warnings) &&
     isString(value.settingsRevision) &&
+    (
+      value.hardMarginsMm === undefined ||
+      value.hardMarginsMm === null ||
+      isPageMargins(value.hardMarginsMm)
+    ) &&
     (value.previewPages === undefined || isStringArray(value.previewPages)) &&
     isSheetPreviewLayout(value.layout);
 }

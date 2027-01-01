@@ -17,6 +17,7 @@ from photomaster_print.models import (
     HighSpeedCapability,
     ImageMetadata,
     PaperSizeOption,
+    PageMargins,
     PreviewResult,
     PrintJob,
     PrintJobStatus,
@@ -148,12 +149,15 @@ class FakeImages:
 class FakePreviews:
     def __init__(self):
         self.calls = []
+        self.hard_margins_mm = None
 
-    def render(self, image_id, settings, soft_proof, crop=None):
+    def render(self, image_id, settings, soft_proof, crop=None, hard_margins_mm=None):
+        self.hard_margins_mm = hard_margins_mm
         self.calls.append(("render", image_id, settings, soft_proof, crop))
         return PREVIEW
 
-    def render_sheet(self, photos, settings, soft_proof, sheet):
+    def render_sheet(self, photos, settings, soft_proof, sheet, hard_margins_mm=None):
+        self.hard_margins_mm = hard_margins_mm
         self.calls.append(("render_sheet", photos, settings, soft_proof, sheet))
         return PREVIEW
 
@@ -278,6 +282,49 @@ class PrintApiTests(unittest.TestCase):
         self.assertEqual(self.application.previews.calls[0][3], True)
         self.assertIsNone(self.application.previews.calls[0][4])
         self.assertNotIn(self.token, response.text)
+
+    def test_preview_rejects_negative_and_page_consuming_margins(self):
+        for margins in (
+            {"topMm": -1, "rightMm": 0, "bottomMm": 0, "leftMm": 0},
+            {"topMm": 0, "rightMm": 60, "bottomMm": 0, "leftMm": 50},
+        ):
+            with self.subTest(margins=margins):
+                response = self.client.post(
+                    f"/api/images/{IMAGE.id}/preview",
+                    headers=self.headers,
+                    json={
+                        "settings": {**SETTINGS.to_dict(), "margins": margins},
+                        "softProof": False,
+                    },
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json()["error"]["code"], "INVALID_PRINT_SETTINGS")
+
+    def test_preview_passes_driver_hard_margins_to_renderer(self):
+        measured = PageMargins(top_mm=1, right_mm=2, bottom_mm=3, left_mm=4)
+        self.application.jobs.get_hard_margins = lambda _settings: measured
+
+        response = self.client.post(
+            f"/api/images/{IMAGE.id}/preview",
+            headers=self.headers,
+            json={"settings": SETTINGS.to_dict(), "softProof": False},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.application.previews.hard_margins_mm, measured)
+
+    def test_preview_defaults_omitted_margins_for_older_ui_clients(self):
+        settings = SETTINGS.to_dict()
+        settings.pop("margins")
+
+        response = self.client.post(
+            f"/api/images/{IMAGE.id}/preview",
+            headers=self.headers,
+            json={"settings": settings, "softProof": False},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.application.previews.calls[0][2].margins, PageMargins())
 
     def test_high_speed_override_is_carried_through_preview_and_job_settings(self):
         settings = SETTINGS.to_dict()

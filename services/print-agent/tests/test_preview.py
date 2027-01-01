@@ -18,6 +18,7 @@ from photomaster_print.models import (
     ColorOwner,
     CropRect,
     FitMode,
+    PageMargins,
     PrintSettings,
     RenderingIntent,
 )
@@ -40,6 +41,30 @@ def _settings(width_mm=100, height_mm=150, fit_mode=FitMode.FIT):
 
 
 class PrintPageCompositionTests(unittest.TestCase):
+    def test_margins_inset_the_content_area_and_keep_the_image_centered(self):
+        settings = replace(
+            _settings(100, 100),
+            margins=PageMargins(top_mm=5, right_mm=20, bottom_mm=15, left_mm=10),
+        )
+
+        page = compose_print_page(Image.new("RGB", (100, 100), "red"), settings, (25.4, 25.4))
+
+        self.assertEqual(page.size, (100, 100))
+        self.assertEqual(page.getpixel((9, 50)), (255, 255, 255))
+        self.assertEqual(page.getpixel((10, 10)), (255, 0, 0))
+        self.assertEqual(page.getpixel((79, 79)), (255, 0, 0))
+        self.assertEqual(page.getpixel((80, 50)), (255, 255, 255))
+
+    def test_margins_must_be_nonnegative_and_leave_printable_area(self):
+        source = Image.new("RGB", (2, 2), "red")
+        for margins in (
+            PageMargins(top_mm=-1),
+            PageMargins(left_mm=100, right_mm=0),
+        ):
+            with self.subTest(margins=margins), self.assertRaises(AgentError) as raised:
+                compose_print_page(source, replace(_settings(100, 100), margins=margins), (25, 25))
+            self.assertEqual(raised.exception.code, "INVALID_PRINT_SETTINGS")
+
     def test_rejects_oversized_print_layout_before_allocating(self):
         source = Image.new("RGB", (4, 4))
         oversized = _settings(1000, 1000)
@@ -208,6 +233,23 @@ class PreviewRendererTests(unittest.TestCase):
         self.assertEqual(result.ppi, 50.8)
         self.assertEqual(self.source.read_bytes(), self.source_bytes)
 
+    def test_preview_surfaces_hard_margins_and_warns_when_they_are_unknown_or_exceeded(self):
+        settings = _settings()
+
+        unknown = self.renderer.render(self.image_id, settings, False)
+        known = PageMargins(top_mm=2, right_mm=2, bottom_mm=2, left_mm=2)
+        measured = self.renderer.render(
+            self.image_id,
+            settings,
+            False,
+            hard_margins_mm=known,
+        )
+
+        self.assertIsNone(unknown.hard_margins_mm)
+        self.assertTrue(any("hard margins are unknown" in warning for warning in unknown.warnings))
+        self.assertEqual(measured.hard_margins_mm, known)
+        self.assertTrue(any("smaller than the printer hard margins" in warning for warning in measured.warnings))
+
     def test_borderless_preview_shows_reported_overrun_and_edge_crop(self):
         source = Image.new("RGB", (20, 20), "red")
         for coordinate in range(20):
@@ -324,6 +366,30 @@ class PreviewRendererTests(unittest.TestCase):
 
 
 class NUpLayoutTests(unittest.TestCase):
+    def test_user_margins_are_additional_to_existing_cut_mark_spacing(self):
+        from photomaster_print.imaging.preview import calculate_n_up_layout
+
+        layout = calculate_n_up_layout(
+            paper_width_mm=127,
+            paper_height_mm=177.8,
+            paper_size_id="5x7",
+            photo_width_mm=35,
+            photo_height_mm=45,
+            photo_count=1,
+            fill="corner",
+            margins=PageMargins(top_mm=5, right_mm=7, bottom_mm=9, left_mm=11),
+        )
+
+        self.assertEqual(layout["margin_mm"], 3)
+        self.assertEqual(layout["user_margins_mm"], {
+            "top_mm": 5,
+            "right_mm": 7,
+            "bottom_mm": 9,
+            "left_mm": 11,
+        })
+        self.assertEqual(layout["placements"][0]["x_mm"], 14)
+        self.assertEqual(layout["placements"][0]["y_mm"], 8)
+
     def test_n_up_uses_existing_sheet_defaults_and_order(self):
         from photomaster_print.imaging.preview import calculate_n_up_layout
 
